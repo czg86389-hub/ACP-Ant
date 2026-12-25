@@ -3,6 +3,12 @@
 网页控制面板会定期读取这个文件（只读取，不上传任何数据）：这里出现比你正在运行的版本更新的版本号时，面板顶部会提示，
 用 `git clone` + `./install.sh` 装的可以在面板里一键更新。格式：`## 版本号 — 日期`，下面每行一条 `- 改动`。
 
+## 1.6.0 — 2026-12-25
+- 加：**控制面板一键热切换全局输出模型与思考档位**（`model_policy.py`）：顶部工具栏新增「输出模型」快捷切换按钮（「设置」页同步集成），支持在 `Gemini Helium（氦）`、`Gemini 4 Neon（氖）`、`Gemini 4 Carbon（碳）`、`Gemini 4 Hydrogen（氢）`、`Gemini 3.8 Flash`、`Orchestrator Neon`、`Claude Sonnet 5.5`、`Claude Opus 5.5` 与「不强制统一（按原请求）」之间自由切换，并可选 `Low / Medium / High / XHigh` 思考档位；保存后跨主网关与第三路进程毫秒级实时生效，无需重启服务、不中断在途流式请求。
+- 加：**第三路 Gemini 网页端「任务」模式额度池（`carbon-lane3` + `web_provider.py` + `web_login.py`）**：支持免费号（任务模式解锁 `Helium`）、Google AI Pro/Ultra 个人号与商业版企业号混池负载均衡，内置服务端隔离浏览器在线登录与自动续期保活；三路通用模型默认按「① 第三路网页端任务额度首选 → ② 第一路 Antigravity 次选 → ③ AI Studio 备选」自动故障转移，并按各网页号真实模型权限精准路由（切换 `4 Neon` 时自动跳过仅支持 `Helium` 的免费网页号，杜绝静默降级）。
+- 加：**全面支持 `Gemini Helium`（`gemini-helium` / `gemini-helium-high`）**：打通网页端任务模式（`FEATURE_MODE_REMY` + `56fdd199312815e2`，自动兼容新旧账号模型表与 `otAQ7b` `data[24]` 任务策略表，独立子进程绑号探针零串号）、Antigravity 与 AI Studio 三路 `gemini-helium` 归一映射。
+- 改：**取消控制面板 `Refresh Token` 添加/登录账号方式**：添加账号与重新登录统一走标准 Google OAuth 浏览器授权流程，后端 `/panel/api/accounts/{name}/login/token` 接口同步停用（HTTP 403）。
+
 ## 1.5.9 — 2026-11-27
 - 改：启用 AI Studio 第二路后，共用模型（默认 `gemini-3.8-flash`、`gemini-4-hydrogen`、`gemini-4-neon`、`gemini-4-carbon`）默认优先使用所有就绪账号的 AI Studio 每日额度（`AGY_STUDIO_FIRST=1`），AI Studio 全部冷却、达到限额或无 Ultra 档位（如 `gemini-4-carbon`）时自动无感改用 Antigravity；需要显式先走 Antigravity 可传 `antigravity/<模型名>` 或设 `AGY_STUDIO_FIRST=0`。同时统一 `Gemini 4 Hydrogen`、`Gemini 4 Neon`、`Gemini 4 Carbon` 在两路的全部名称写法（`aistudio/gemini-4-*`、`aistudio/gemini-4-*-high/medium`、`gemini-4-*-high/medium`、`Gemini 4 Neon (High)`、`Gemini 4 Carbon (High)`、`models/gemini-4-*` 等均归一为同一模型并保留思考档位）。
 - 修：`aistudio.sh` 生成的 AIStudio2API 配置原来写死 `WARM_WORKER_LIMIT=2`（以及小于默认启动并发的 `MAX_ACTIVE_WORKERS=3`），导致即使有十几个就绪账号，请求也只在 2 个预热账号之间轮转、其余账号长期 0 次调用。现在改为 `WARM_WORKER_LIMIT=30`、`MAX_ACTIVE_WORKERS=30`、`ROUTING_STRATEGY=round-robin`，所有开启的 AI Studio 账号均匀轮询。

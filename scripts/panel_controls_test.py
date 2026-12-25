@@ -223,7 +223,7 @@ with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False, encoding='utf-
     f.write(script)
 r = subprocess.run(['node', '-e', code, f.name], capture_output=True, text=True, encoding='utf-8')
 os.unlink(f.name)
-ok('let mode = "token";' in html and 'setMode("token");' in html and html.count('<button data-m="token" class="on">Refresh Token') == 2
-   and '<div id="lgOauth" style="display:none">' in html, 'both login dialogs open on Refresh Token (no Google page needed)')
+ok('Refresh Token' not in html and 'login/token' not in html and 'OAuth 授权' in html and 'modelModal()' in html,
+   'login dialogs use OAuth only (Refresh Token removed) and expose model switcher')
 ok(r.returncode == 0 and 'PANEL_CONTROLS_PASS' in r.stdout, 'panel renders two switches, model lists and search' + ((' :: ' + r.stderr[-600:]) if r.returncode else ''))
 print('%d/%d passed' % (checks, checks))

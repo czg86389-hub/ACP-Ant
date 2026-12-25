@@ -2,6 +2,7 @@
 WebSocket) stands in; no Google, no agy, no production call, no real credential."""
 import asyncio, json, os, re, subprocess, sys, tempfile, threading, time
 from pathlib import Path
+os.environ.setdefault("AGY_UNIVERSAL_MODELS", ",")
 
 root = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent).resolve()
 sys.path.insert(0, str(root))
@@ -248,9 +249,9 @@ const vm=require('vm'),assert=require('assert'),fs=require('fs');const s=fs.read
 const names=['when','studioState','studioQuota','studioBody','studioBtn','switchHtml','studioSwitch','studioDelBtn','studioHtml','studioOnlyHtml'];
 const src=names.map(n=>{const i=s.indexOf('function '+n+'(');assert(i>=0,n);let d=0,j=s.indexOf('{',i);for(let k=j;k<s.length;k++){if(s[k]==='{')d++;if(s[k]==='}'&&--d===0)return s.slice(i,k+1);}}).join('\n');
 const c={esc:String,num:String,ago:t=>'T'+t,copy(){},DATA:{studio:{configured:true,error:''}}};vm.createContext(c);vm.runInContext(src,c);
-const row={account_id:'a@b',email:'a@b',ready:true,state:'ready',exit:'1.2.3.4',models:['m'],quota:{plan:'Free',used_today:{requests:2},limits:[],service_state:'RUNNING'}};
+const row={account_id:'a@b',email:'a@b',ready:true,state:'ready',exit:'1.2.3.4',models:['m'],quota:{plan:'Free',used_today:{succeeded:2},limits:[],service_state:'RUNNING'}};
 let h=c.studioHtml({email:'a@b',studio:row,studio_link:'linked'});
-assert(h.includes('出口 1.2.3.4')&&h.includes('剩余 <b>未知</b>')&&h.includes('请求 <b>2</b>')&&!h.includes('网页会话'),'render');
+assert(h.includes('出口 1.2.3.4')&&h.includes('成功 <b>2</b>')&&!h.includes('网页会话'),'render');
 h=c.studioHtml({email:'a@b',studio:{...row,ready:false,state:'auth_required',error:'隔离登录态失效'},studio_link:'linked'});assert(h.includes('隔离登录态失效'),'reason');
 console.log('PANEL_RENDER_PASS');
 """

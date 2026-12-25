@@ -1,0 +1,21 @@
+[Unit]
+Description=ACP-Ant Lane 3: Gemini Web (Task Mode / Pro / Enterprise) Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@ROOT@/carbon-lane3
+Environment=CARBON_FORCE_IPV4=1
+Environment=CARBON_KIT_HOME=@ROOT@/carbon-lane3/carbon-data
+Environment=LANE3_ROOT=@ROOT@/carbon-lane3
+Environment=AGY_MAIN_ROOT=@ROOT@
+Environment=ACPANT_WEB_CONFIG=@ROOT@/geminiweb.json
+ExecStart=@ROOT@/venv/bin/uvicorn lane3_bridge:app --host 127.0.0.1 --port 2052 --app-dir @ROOT@/carbon-lane3 --log-level info
+Restart=always
+RestartSec=3
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

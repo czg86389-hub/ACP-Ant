@@ -55,15 +55,23 @@ import urllib.request
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from studio_provider import PREFIX as STUDIO_PREFIX, STUDIO, is_studio_model
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from studio_provider import PREFIX as STUDIO_PREFIX, STUDIO, is_studio_model, quota_day_start
+_ORIG_STUDIO = STUDIO
+from web_provider import PREFIX as WEB_PREFIX, WEB, is_web_model
+import model_policy
+import studio_watch  # AI Studio per-account watchdog: silent / busy account -> next account first (12-02)
+studio_watch.on_event = lambda level, acct, text: event(level, acct, text)
 
-__version__ = "1.5.9"     # keep in step with the newest heading in CHANGELOG.md (the panel compares against it)
+__version__ = "1.6.0"     # keep in step with the newest heading in CHANGELOG.md (the panel compares against it)
 
 log = logging.getLogger("acp-ant")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -101,21 +109,27 @@ DEFAULT_MODEL = os.environ.get("AGY_DEFAULT_MODEL", "gemini-3.8-flash-medium")
 MODEL_FALLBACK = _env_bool("AGY_MODEL_FALLBACK", True)         # unknown model name -> DEFAULT_MODEL instead of an error
 # Models whose quota is shared between Antigravity ("gemini-4-neon") and AI Studio ("aistudio/gemini-4-neon"): when
 # the first source cannot serve (limit reached, cooling down, logged out, down), the same request goes to the other.
+UNIVERSAL_MODELS = frozenset(m.strip() for m in os.environ.get(
+    "AGY_UNIVERSAL_MODELS", "gemini-helium,gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-3.8-flash").split(",") if m.strip())
 SHARED_MODELS = frozenset(m.strip() for m in os.environ.get(
-    "AGY_SHARED_MODELS", "gemini-3.8-flash,gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon").split(",") if m.strip())
-# When AI Studio is configured, use AI Studio's daily quota first for unprefixed shared models ("gemini-4-hydrogen"),
-# falling back to Antigravity when AI Studio cannot serve ("antigravity/<model>" or AGY_STUDIO_FIRST=0 picks Antigravity first).
+    "AGY_SHARED_MODELS", "gemini-helium,gemini-3.8-flash,gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon").split(",") if m.strip()) | UNIVERSAL_MODELS
+# When AI Studio is configured, use AI Studio's daily quota first for universal / shared models ("gemini-4-hydrogen", "gemini-4-neon"),
+# falling back to Gemini Web (lane 2) and Antigravity (lane 3). Universal models forcibly normalize any provider prefix into the 3-lane pool.
 STUDIO_FIRST = _env_bool("AGY_STUDIO_FIRST", True)
+WEB_ENABLED = _env_bool("AGY_WEB_ENABLED", True)
+STUDIO_LANE_TIMEOUT = _env_int("AGY_STUDIO_LANE_TIMEOUT", 90)
+WEB_LANE_TIMEOUT = _env_int("AGY_WEB_LANE_TIMEOUT", 90)
 STUDIO_ULTRA_ONLY = frozenset(("gemini-4-carbon",))
 # Thought level used when a request names none ("model=level", comma separated; empty = each model's own default).
 # A level the model does not offer becomes the nearest lower one it has (xhigh -> high -> medium -> low).
 DEFAULT_LEVELS = dict(p.split("=", 1) for p in (x.strip() for x in os.environ.get(
-    "AGY_DEFAULT_LEVELS", "gemini-4-neon=xhigh,gemini-4-hydrogen=xhigh,gemini-4-carbon=high,gemini-3.8-flash=high").split(",")) if "=" in p)
+    "AGY_DEFAULT_LEVELS", "gemini-helium=high,gemini-4-neon=xhigh,gemini-4-hydrogen=xhigh,gemini-4-carbon=high,gemini-3.8-flash=high").split(",")) if "=" in p)
 MAX_IMAGES = _env_int("AGY_MAX_IMAGES", 200)                   # images per request. Measured 2026-11-12: Gemini 3.8 Flash
 # agy cuts a prompt that is too long at the END (about 188 000 characters), which loses the newest input. Keep the
 # whole prompt under this many characters by leaving out the oldest history (0 = no limit).
 MAX_PROMPT_CHARS = _env_int("AGY_MAX_PROMPT_CHARS", 150_000)
 HISTORY_TOOL_RESULT_CHARS = 20_000      # a single old tool result longer than this is shortened (head + tail)
+BLOCK_PROXY_LEAK = _env_bool("AGY_BLOCK_PROXY_LEAK", True)     # refuse prompts that self-disclose proxy / wrapper origin
 #   saw all of 200 numbered images in order; 250 made Antigravity stop with "agent execution terminated". Images of the
 #   latest message are never dropped (more than this is a 400); only older turns' images give way, oldest first.
 FETCH_IMAGES = _env_bool("AGY_FETCH_IMAGES", True)             # download http(s) image URLs sent by clients
@@ -155,6 +169,11 @@ AUDIO_FORMATS = {"wav": "audio/wav", "mp3": "audio/mpeg", "aac": "audio/aac", "o
 # Public model name -> (Antigravity model id, thought level or None to keep the account default).
 # Names not listed here are passed through; a trailing -high / -medium / -low selects the thought level.
 MODEL_ALIASES: dict[str, tuple[str, str | None]] = {
+    "gemini-helium-xhigh": ("gemini-helium", "xhigh"),
+    "gemini-helium-high": ("gemini-helium", "high"),
+    "gemini-helium-medium": ("gemini-helium", "medium"),
+    "gemini-helium-low": ("gemini-helium", "low"),
+    "gemini-helium": ("gemini-helium", None),
     "gemini-4-hydrogen-xhigh": ("gemini-4-hydrogen", "xhigh"),
     "gemini-4-hydrogen-high": ("gemini-4-hydrogen", "high"),
     "gemini-4-hydrogen-medium": ("gemini-4-hydrogen", "medium"),
@@ -176,6 +195,18 @@ MODEL_ALIASES: dict[str, tuple[str, str | None]] = {
     "gemini-3.8-flash": ("gemini-3.8-flash", None),
     "gemini-4-argon-high": ("gemini-4-argon", "high"),
     "gemini-4-argon": ("gemini-4-argon", None),
+    "gemini-pro-orchestrator-neon-high": ("gemini-pro-orchestrator-neon", "high"),
+    "gemini-pro-orchestrator-neon-medium": ("gemini-pro-orchestrator-neon", "medium"),
+    "gemini-pro-orchestrator-neon-low": ("gemini-pro-orchestrator-neon", "low"),
+    "gemini-pro-orchestrator-neon": ("gemini-pro-orchestrator-neon", None),
+    "claude-sonnet-5-5-high": ("claude-sonnet-5-5", "high"),
+    "claude-sonnet-5-5-medium": ("claude-sonnet-5-5", "medium"),
+    "claude-sonnet-5-5-low": ("claude-sonnet-5-5", "low"),
+    "claude-sonnet-5-5": ("claude-sonnet-5-5", None),
+    "claude-opus-5-5-high": ("claude-opus-5-5", "high"),
+    "claude-opus-5-5-medium": ("claude-opus-5-5", "medium"),
+    "claude-opus-5-5-low": ("claude-opus-5-5", "low"),
+    "claude-opus-5-5": ("claude-opus-5-5", None),
 }
 try:  # extra aliases: AGY_MODEL_ALIASES='{"fast": ["gemini-3.8-flash", "low"], "claude-haiku-5-5": ["gemini-3.8-flash", "low"]}'
     for _k, _v in json.loads(os.environ.get("AGY_MODEL_ALIASES") or "{}").items():
@@ -184,7 +215,8 @@ except (ValueError, TypeError, IndexError, AttributeError):
     log.warning("AGY_MODEL_ALIASES is not valid JSON of the form {\"name\": [\"model\", \"level\"]}; ignored")
 
 LEVELS = ("low", "medium", "high", "xhigh")
-_GEMINI4_NAME = re.compile(r"^gemini[\s_-]*4(?:\.0)?[\s_-]*(hydrogen|neon|carbon|argon)(?:[\s_-]+(xhigh|high|medium|low))?$", re.I)
+_GEMINI4_NAME = re.compile(r"^gemini[\s_-]*(?:4(?:\.0)?[\s_-]*)?(hydrogen|neon|carbon|argon)(?:[\s_-]+(xhigh|high|medium|low))?$", re.I)
+_HELIUM_NAME = re.compile(r"^gemini[\s_-]*(?:4(?:\.0)?[\s_-]*)?helium(?:[\s_-]+(xhigh|high|medium|low))?$", re.I)
 
 
 def _canonical_model_name(name: str) -> str:
@@ -192,7 +224,7 @@ def _canonical_model_name(name: str) -> str:
     ('Gemini 4 Hydrogen (Medium)', 'Gemini 4 Neon (High)', 'Gemini 4 Carbon', 'gemini_4_neon') to canonical slug."""
     s = (name or DEFAULT_MODEL).strip()
     s = re.sub(r"\[[^\]]*\]$", "", s)
-    for pfx in (STUDIO_PREFIX, ANTIGRAVITY_PREFIX, "models/"):
+    for pfx in (STUDIO_PREFIX, WEB_PREFIX, ANTIGRAVITY_PREFIX, "models/"):
         if s.lower().startswith(pfx):
             s = s[len(pfx):].strip()
             break
@@ -200,6 +232,9 @@ def _canonical_model_name(name: str) -> str:
         if "/" in s:
             s = s.split("/")[-1].strip()
     s = re.sub(r"\s*[（(]\s*(xhigh|high|medium|low)\s*[)）]\s*$", r"-\1", s, flags=re.I)
+    mh = _HELIUM_NAME.match(s)
+    if mh:
+        return ("gemini-helium-" + mh.group(1).lower()) if mh.group(1) else "gemini-helium"
     mg = _GEMINI4_NAME.match(s)
     if mg:
         base = "gemini-4-" + mg.group(1).lower()
@@ -208,8 +243,13 @@ def _canonical_model_name(name: str) -> str:
 
 
 def resolve_model(name: str) -> tuple[str, str | None]:
-    """Client model name -> (Antigravity model id, thought level). Accepts aliases, provider prefixes
-    ("aistudio/gemini-4-hydrogen-medium", "antigravity/gemini-4-hydrogen"), display names, and -low/-medium/-high."""
+    """Client model name -> (Antigravity model id, thought level). Dynamically controlled via model_policy.json."""
+    pol = model_policy.get_policy()
+    raw_s = (name or (pol["full_model"] if pol["enabled"] else DEFAULT_MODEL)).strip()
+    low_s = raw_s.lower()
+    if pol["enabled"] and "image" not in low_s and "flash-lite" not in low_s:
+        if any(k in low_s for k in ("helium", "neon", "hydrogen", "carbon", "argon", "3.8-flash", "3_8_flash", "orchestrator", "claude")):
+            return pol["base"], pol["effective_effort"]
     name = _canonical_model_name(name)
     for cand in (name, re.sub(r"-(\d{8}|latest)$", "", name)):
         if cand in MODEL_ALIASES:
@@ -752,6 +792,11 @@ def event(level: str, account: str, text: str) -> None:
     EVENTS.append({"t": time.time(), "level": level, "account": account, "text": text[:300]})
 
 
+def stats_day(offset_days: int = 0) -> str:
+    """Calendar day key aligned with Google / AI Studio Pacific 00:00 quota reset boundary."""
+    return (quota_day_start() - timedelta(days=offset_days)).strftime("%Y-%m-%d")
+
+
 class Stats:
     """Requests and tokens per account per day, kept 31 days in $AGY_ROOT/stats.json."""
 
@@ -766,7 +811,7 @@ class Stats:
             pass
 
     def record(self, account: str, ok: bool, tokens_in: int = 0, tokens_out: int = 0) -> None:
-        day = time.strftime("%Y-%m-%d")
+        day = stats_day(0)
         d = self.days.setdefault(day, {}).setdefault(account, {"ok": 0, "fail": 0, "in": 0, "out": 0})
         d["ok" if ok else "fail"] += 1
         d["in"] += tokens_in
@@ -774,11 +819,27 @@ class Stats:
         self.dirty = True
 
     def summary(self, account: str, days: int = 1) -> dict[str, int]:
-        keys = sorted(self.days)[-days:]
+        keys = [stats_day(i) for i in range(max(1, days))]
         out = {"ok": 0, "fail": 0, "in": 0, "out": 0}
         for k in keys:
-            for f, v in self.days[k].get(account, {}).items():
+            bucket = self.days.get(k)
+            if not bucket:
+                continue
+            for f, v in bucket.get(account, {}).items():
                 out[f] = out.get(f, 0) + v
+        return out
+
+    def prefix_summary(self, prefix: str, days: int = 1) -> dict[str, int]:
+        keys = [stats_day(i) for i in range(max(1, days))]
+        out = {"ok": 0, "fail": 0, "in": 0, "out": 0}
+        for k in keys:
+            bucket = self.days.get(k)
+            if not bucket:
+                continue
+            for acct, row in bucket.items():
+                if acct.startswith(prefix):
+                    for f, v in row.items():
+                        out[f] = out.get(f, 0) + v
         return out
 
     def save(self) -> None:
@@ -797,6 +858,8 @@ class Stats:
 
 
 STATS = Stats(os.path.join(ROOT, "stats.json"))
+GATEWAY_INFLIGHT = 0
+WEB.on_usage = lambda email, ok, ti, to: STATS.record("web:" + (email or "pool"), ok, ti, to)
 
 
 class Pool:
@@ -948,18 +1011,19 @@ def select_account(request: Request) -> None:
 
 def pinned_email(model: Any) -> str:
     pin = PIN.get()
-    if not is_studio_model(model):
+    if not (is_studio_model(model) or is_web_model(model)):
         return ""
     if pin and not pin[1]:
-        raise HTTPException(400, "X-ACP-Account: this account has no verified Google e-mail yet, so it cannot be linked to AI Studio")
+        raise HTTPException(400, "X-ACP-Account: this account has no verified Google e-mail yet, so it cannot be linked to AI Studio / Gemini Web")
     return pin[1] if pin else ""
 
 
-# ------------------------------------------------------------------------------- quota shared by both sources
-STUDIO_FALLBACK_STATUS = {403, 429, 500, 502, 503, 504}     # AI Studio limit / refusal / cooling / service down
+# ------------------------------------------------------------------------------- quota shared across all 3 sources
+STUDIO_FALLBACK_STATUS = {403, 404, 408, 429, 500, 502, 503, 504, 520, 522, 524, 529}
 STUDIO_TRIED: contextvars.ContextVar = contextvars.ContextVar("acp_studio_tried", default=False)   # no ping-pong
+WEB_TRIED: contextvars.ContextVar = contextvars.ContextVar("acp_web_tried", default=False)
 STOP_ON_TOOLS: contextvars.ContextVar[bool] = contextvars.ContextVar("acp_stop_on_tools", default=False)
-SHARED_FALLBACK_KINDS = ("QUOTA", "RATE_LIMIT", "UPSTREAM_LIMIT", "NO_ACCOUNT", "VERIFY")
+SHARED_FALLBACK_KINDS = ("QUOTA", "RATE_LIMIT", "UPSTREAM_LIMIT", "NO_ACCOUNT", "VERIFY", "UNKNOWN_MODEL")
 
 
 ANTIGRAVITY_PREFIX = "antigravity/"
@@ -969,12 +1033,26 @@ def is_antigravity_model(model: Any) -> bool:
     return isinstance(model, str) and model.lower().startswith(ANTIGRAVITY_PREFIX)
 
 
+def universal_base(model: Any) -> str:
+    """Forced 3-lane universal model base ('gemini-4-hydrogen' or 'gemini-4-neon'), regardless of channel prefix."""
+    name = str(model or "").strip()
+    base = resolve_model(name)[0] if name else ""
+    return base if base in UNIVERSAL_MODELS else ""
+
+
 def shared_base(model: Any) -> str:
     """The shared model id behind "gemini-4-hydrogen", "gemini-4-hydrogen-medium", "aistudio/gemini-4-hydrogen-medium",
     "Gemini 4 Hydrogen", etc., else ""."""
     name = str(model or "").strip()
     base = resolve_model(name)[0] if name else ""
     return base if base in SHARED_MODELS else ""
+
+
+def _antigravity_wanted(base: str, effort: str | None = None) -> frozenset[str]:
+    """All Antigravity model IDs matching `base` (Antigravity advertises level-suffixed IDs like gemini-4-neon-high)."""
+    if base in SHARED_MODELS:
+        return frozenset({base} | {f"{base}-{lv}" for lv in LEVELS})
+    return frozenset({base} | ({f"{base}-{effort}"} if effort else set()))
 
 
 async def studio_can_serve(base: str, email: str = "") -> bool:
@@ -988,6 +1066,7 @@ async def studio_can_serve(base: str, email: str = "") -> bool:
     cands = [r for r in rows if r.get("ready") and (not email or str(r.get("email") or "").lower() == email)]
     if base in STUDIO_ULTRA_ONLY:
         cands = [r for r in cands if str((r.get("quota") or {}).get("plan") or "").lower() == "ultra"]
+    cands = [r for r in cands if not r.get("models") or base in (r.get("models") or [])]
     cands = [r for r in cands if not any(lim.get("model") in (base, "*")
                                          for lim in ((r.get("quota") or {}).get("limits") or []))]
     return bool(cands)
@@ -996,7 +1075,7 @@ async def studio_can_serve(base: str, email: str = "") -> bool:
 def antigravity_can_serve(base: str, effort: str | None = None) -> bool:
     """Is some Antigravity account that offers this model usable right now (within the caller's pin)?"""
     POOL.scan()
-    wanted = {base} | ({"%s-%s" % (base, effort)} if effort else set())
+    wanted = _antigravity_wanted(base, effort)
     pin = PIN.get()
     accs = [a for a in POOL.accounts.values() if not pin or a.name == pin[0]]
     offering = [a for a in accs if not wanted.isdisjoint(a.models)]
@@ -1015,23 +1094,42 @@ def nearest_level(effort: str | None, levels: list[str]) -> str | None:
     return lower[-1] if lower else effort
 
 
-def with_level(path: str, body: dict, effort: str | None) -> dict:
-    """An AI Studio request with this thought level unless the client already chose one (Chat / Responses)."""
+def _body_effort(path: str, body: dict) -> str | None:
+    raw = None
+    if path == "/v1/chat/completions":
+        raw = body.get("reasoning_effort")
+    elif path == "/v1/responses":
+        raw = (body.get("reasoning") or {}).get("effort")
+    lv = str(raw or "").strip().lower()
+    return lv if lv in LEVELS else None
+
+
+def with_level(path: str, body: dict, effort: str | None, force: bool = False) -> dict:
+    """Attach thought level to a request (overwriting when `force=True`, e.g. explicit -high suffix on model name)."""
     if not effort:
         return body
     out = dict(body)
     if path == "/v1/chat/completions":
-        out.setdefault("reasoning_effort", effort)
+        if force or not out.get("reasoning_effort"):
+            out["reasoning_effort"] = effort
     elif path == "/v1/responses":
-        out["reasoning"] = {**(out.get("reasoning") or {}), "effort": (out.get("reasoning") or {}).get("effort") or effort}
+        cur = (out.get("reasoning") or {}).get("effort")
+        out["reasoning"] = {**(out.get("reasoning") or {}), "effort": effort if (force or not cur) else cur}
     return out
 
 
-def _studio_body(path: str, body: dict, base: str) -> dict:
-    """The same request for AI Studio: "aistudio/<base>", the thought level of a "-high" style name (or the model's
-    default level) kept."""
-    effort = resolve_model(str(body.get("model") or ""))[1] or DEFAULT_LEVELS.get(base)
-    return with_level(path, dict(body, model=STUDIO_PREFIX + base), effort)
+def _studio_body(path: str, body: dict, base: str, explicit_lv: str | None = None) -> dict:
+    """The same request for AI Studio: "aistudio/<base>", preserving explicit suffix, body effort, or default level."""
+    lv = explicit_lv or resolve_model(str(body.get("model") or ""))[1]
+    effort = lv or _body_effort(path, body) or DEFAULT_LEVELS.get(base)
+    return with_level(path, dict(body, model=STUDIO_PREFIX + base), effort, force=bool(lv))
+
+
+def _web_body(path: str, body: dict, base: str, explicit_lv: str | None = None) -> dict:
+    """The same request for Gemini Web: "geminiweb/<base>", preserving explicit suffix, body effort, or default level."""
+    lv = explicit_lv or resolve_model(str(body.get("model") or ""))[1]
+    effort = lv or _body_effort(path, body) or DEFAULT_LEVELS.get(base)
+    return with_level(path, dict(body, model=WEB_PREFIX + base), effort, force=bool(lv))
 
 
 def _studio_failed(resp: Any) -> bool:
@@ -1040,59 +1138,239 @@ def _studio_failed(resp: Any) -> bool:
     return resp.status_code in STUDIO_FALLBACK_STATUS
 
 
+async def web_can_serve(base: str, email: str = "") -> bool:
+    if not base or not WEB_ENABLED or not WEB.configured:
+        return False
+    return await WEB.can_serve(base, email)
+
+
+async def _try_web_lane(path: str, body: dict, headers: Any, base: str, explicit_lv: str | None, pin_email: str, reason_msg: str = "") -> Any:
+    if not (WEB_ENABLED and WEB.configured and not WEB_TRIED.get() and await web_can_serve(base, pin_email)):
+        return None
+    WEB_TRIED.set(True)
+    has_backup = antigravity_can_serve(base, explicit_lv) or (STUDIO.configured and await studio_can_serve(base, pin_email))
+    lane_timeout = WEB_LANE_TIMEOUT if has_backup else None
+    try:
+        wresp = await WEB.forward(path, _web_body(path, body, base, explicit_lv), headers, pin_email, timeout=lane_timeout)
+    except TypeError:
+        wresp = await WEB.forward(path, _web_body(path, body, base, explicit_lv), headers, pin_email)
+    if studio_watch.ENABLED:
+        wresp = await studio_watch.screen_canned(wresp)   # short canned "language model" refusal is not an answer
+    if not _studio_failed(wresp) and getattr(wresp, "status_code", 200) < 400:
+        if reason_msg:
+            event("info", "", reason_msg)
+        return wresp
+    WEB._accounts_at = 0.0
+    if isinstance(wresp, StreamingResponse):
+        await wresp.aclose()
+    return None
+
+
+_BINARY_PART_TYPES = frozenset(("file", "input_file", "video_url", "audio_url", "input_audio", "document"))
+_BINARY_PREFIXES = ("data:video/", "data:audio/", "data:application/pdf")
+
+
+def _has_binary_media(obj: Any, depth: int = 0) -> bool:
+    """Does the request carry video / audio / PDF? Antigravity's ACP interface cannot take those (HTTP 400), so such
+    requests keep going to AI Studio first even when AGY_STUDIO_FIRST=0 (2026-12-07)."""
+    if depth > 12:
+        return False
+    if isinstance(obj, dict):
+        t = obj.get("type")
+        if isinstance(t, str) and t in _BINARY_PART_TYPES:
+            return True
+        return any(_has_binary_media(v, depth + 1) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_binary_media(v, depth + 1) for v in obj)
+    if isinstance(obj, str):
+        return obj[:24].lower().startswith(_BINARY_PREFIXES)
+    return False
+
+
+async def _studio_send(path: str, sbody: dict, headers: Any, email: str, base: str, timeout: Any = None) -> Any:
+    """① AI Studio. Without a pinned account the gateway picks the account itself and watches the stream
+    (studio_watch): an account silent for AGY_STUDIO_FIRST_WAIT seconds or answering 429 / 5xx rests and the next
+    account is tried before the request falls back to the next lane."""
+    if studio_watch.ENABLED and STUDIO is _ORIG_STUDIO and not email and base:
+        return await studio_watch.forward(path, sbody, headers, base, timeout=timeout,
+                                          ultra_only=base in STUDIO_ULTRA_ONLY)
+    try:
+        return await STUDIO.forward(path, sbody, headers, email, timeout=timeout)
+    except TypeError:
+        return await STUDIO.forward(path, sbody, headers, email)
+
+
+WEB_FIRST = _env_bool("AGY_WEB_FIRST", True)
+
+
 async def dispatch(path: str, body: dict, headers: Any) -> tuple[Any, dict]:
-    """(response, body): a response to return as it is, or None and the body to serve on Antigravity."""
+    """3-lane routing (2026-12-15 priority: ① Commercial Gemini Web -> ② Antigravity Pool -> ③ AI Studio).
+    Raw binary video/audio/PDF requests still go directly to AI Studio because ACP rejects non-image binary payloads.
+    Universal models (`gemini-4-hydrogen`, `gemini-4-neon`) normalize all channel prefixes into this 3-lane pool
+    unless an explicit single-lane debug header (`X-ACP-Lane`) or single-account prefixed pin (`X-ACP-Account`) is set."""
     STUDIO_TRIED.set(False)
+    WEB_TRIED.set(False)
     model = body.get("model")
-    base = shared_base(model)
+    u_base = universal_base(model)
+    base = u_base or shared_base(model)
+    pin = PIN.get()
+    pin_email = pin[1] if pin else ""
+    forced_lane = str((headers.get("x-acp-lane") if headers else "") or "").strip().lower()
+
+    if forced_lane in ("aistudio", "geminiweb", "antigravity"):
+        target_base, explicit_lv = resolve_model(str(model or DEFAULT_MODEL))
+        eff = explicit_lv or _body_effort(path, body) or DEFAULT_LEVELS.get(target_base)
+        if forced_lane == "aistudio":
+            STUDIO_TRIED.set(True)
+            WEB_TRIED.set(True)
+            return await _studio_send(path, _studio_body(path, body, target_base, explicit_lv), headers,
+                                      pinned_email(STUDIO_PREFIX + target_base), target_base), body
+        if forced_lane == "geminiweb":
+            STUDIO_TRIED.set(True)
+            WEB_TRIED.set(True)
+            return await WEB.forward(path, _web_body(path, body, target_base, explicit_lv), headers,
+                                     pinned_email(WEB_PREFIX + target_base)), body
+        STUDIO_TRIED.set(True)
+        WEB_TRIED.set(True)
+        ant_model = "%s-%s" % (target_base, explicit_lv) if explicit_lv else target_base
+        return None, with_level(path, dict(body, model=ant_model), eff, force=bool(explicit_lv))
+
+    pinned_single_source = bool(pin) and (is_web_model(model) or is_studio_model(model) or is_antigravity_model(model))
+    if u_base and not pinned_single_source:
+        explicit_lv = resolve_model(str(model))[1]
+        eff = explicit_lv or _body_effort(path, body) or DEFAULT_LEVELS.get(u_base)
+        ant_model = "%s-%s" % (u_base, explicit_lv) if explicit_lv else u_base
+        ant_body = with_level(path, dict(body, model=ant_model), eff, force=bool(explicit_lv))
+        if pin and not pin_email:
+            return None, ant_body
+
+        # Raw video / audio / PDF binary payloads must go to AI Studio first (ACP rejects them with HTTP 400)
+        if _has_binary_media(body):
+            if STUDIO.configured and await studio_can_serve(u_base, pin_email):
+                STUDIO_TRIED.set(True)
+                resp = await _studio_send(path, _studio_body(path, body, u_base, explicit_lv), headers, pin_email, u_base)
+                if not _studio_failed(resp) and getattr(resp, "status_code", 200) < 400:
+                    return resp, ant_body
+                STUDIO._accounts_at = 0.0
+                if isinstance(resp, StreamingResponse):
+                    await resp.aclose()
+            return None, ant_body
+
+        # Priority ①: 5 Commercial Google Enterprise Web accounts (127.0.0.1:2052)
+        if WEB_FIRST:
+            wresp = await _try_web_lane(path, body, headers, u_base, explicit_lv, pin_email)
+            if wresp is not None:
+                return wresp, ant_body
+            if WEB_TRIED.get():
+                event("warn", "", "%s：第1路（商业版网页端）当前不可用，已切第2路 Antigravity 账号池" % ant_model)
+
+        # Priority ②: Antigravity OAuth account pool ($AGY_ACCOUNTS); if unavailable, Priority ③: AI Studio
+        if not antigravity_can_serve(u_base, explicit_lv):
+            resp = await studio_takeover(path, ant_body, headers, "第2路 Antigravity 账号都在限额 / 冷却")
+            if resp is not None:
+                return resp, ant_body
+        return None, ant_body
+
+    if is_web_model(model):
+        native_raw = str(model)[len(WEB_PREFIX):]
+        native_base, explicit_lv = resolve_model(native_raw)
+        eff = explicit_lv or _body_effort(path, body) or DEFAULT_LEVELS.get(native_base)
+        WEB_TRIED.set(True)
+        resp = await WEB.forward(path, with_level(path, body, eff, force=bool(explicit_lv)), headers, pinned_email(model))
+        if studio_watch.ENABLED:
+            resp = await studio_watch.screen_canned(resp)
+        if base and not pin and _studio_failed(resp):
+            if isinstance(resp, StreamingResponse):
+                await resp.aclose()
+            ant_model = "%s-%s" % (native_base, explicit_lv) if explicit_lv else native_base
+            if antigravity_can_serve(native_base, explicit_lv):
+                event("warn", "", "%s：第1路商业网页端不可用，改用第2路 Antigravity 的 %s" % (model, ant_model))
+                return None, with_level(path, dict(body, model=ant_model), eff, force=bool(explicit_lv))
+            sresp = await studio_takeover(path, dict(body, model=ant_model), headers, "商业网页端与 Antigravity 均不可用")
+            if sresp is not None:
+                return sresp, body
+        return resp, body
+
     if is_studio_model(model):
         native_raw = str(model)[len(STUDIO_PREFIX):]
         native_base, explicit_lv = resolve_model(native_raw)
-        eff = explicit_lv or DEFAULT_LEVELS.get(native_base)
-        resp = await STUDIO.forward(path, with_level(path, body, eff), headers, pinned_email(model))
-        if base and _studio_failed(resp):
-            STUDIO._accounts_at = 0.0
-            ant_model = "%s-%s" % (native_base, explicit_lv) if explicit_lv else native_base
-            event("warn", "", "%s：AI Studio 这次用不了（HTTP %s），改用 Antigravity 的同一模型 %s" % (model, getattr(resp, "status_code", "-"), ant_model))
-            STUDIO_TRIED.set(True)
-            return None, with_level(path, dict(body, model=ant_model), eff)
-        return resp, body
-    pin = PIN.get()
-    if base and STUDIO_FIRST and not is_antigravity_model(model) and STUDIO.configured and not (pin and not pin[1]):
-        if await studio_can_serve(base, pin[1] if pin else ""):
-            STUDIO_TRIED.set(True)
-            resp = await STUDIO.forward(path, _studio_body(path, body, base), headers, pin[1] if pin else "")
-            if not _studio_failed(resp) and getattr(resp, "status_code", 200) < 400:
-                return resp, body
+        eff = explicit_lv or _body_effort(path, body) or DEFAULT_LEVELS.get(native_base)
+        STUDIO_TRIED.set(True)
+        resp = await _studio_send(path, with_level(path, body, eff, force=bool(explicit_lv)), headers, pinned_email(model),
+                                  native_base if base else "")
+        if base and not pin and _studio_failed(resp):
             STUDIO._accounts_at = 0.0
             if isinstance(resp, StreamingResponse):
                 await resp.aclose()
-            event("warn", "", "%s：AI Studio 这次用不了（HTTP %s），改用 Antigravity 的同一模型" % (model, getattr(resp, "status_code", "-")))
-            return None, body
-    if base and STUDIO.configured and not antigravity_can_serve(base, resolve_model(str(model))[1]):
-        resp = await studio_takeover(path, body, headers, "Antigravity 上有这个模型的账号都在限额 / 冷却")
+            wresp = await _try_web_lane(
+                path, body, headers, base, explicit_lv, pin_email,
+                "%s：AI Studio 不可用（HTTP %s），已切商业网页端" % (model, getattr(resp, "status_code", "-")),
+            )
+            if wresp is not None:
+                return wresp, body
+            ant_model = "%s-%s" % (native_base, explicit_lv) if explicit_lv else native_base
+            event("warn", "", "%s：AI Studio 与商业网页端均不可用，改用 Antigravity 的 %s" % (model, ant_model))
+            return None, with_level(path, dict(body, model=ant_model), eff, force=bool(explicit_lv))
+        return resp, body
+
+    if base and not is_antigravity_model(model) and not (pin and not pin_email):
+        explicit_lv = resolve_model(str(model))[1]
+        if _has_binary_media(body):
+            if STUDIO.configured and await studio_can_serve(base, pin_email):
+                STUDIO_TRIED.set(True)
+                resp = await _studio_send(path, _studio_body(path, body, base, explicit_lv), headers, pin_email, base)
+                if not _studio_failed(resp) and getattr(resp, "status_code", 200) < 400:
+                    return resp, body
+                STUDIO._accounts_at = 0.0
+                if isinstance(resp, StreamingResponse):
+                    await resp.aclose()
+        else:
+            if WEB_FIRST:
+                wresp = await _try_web_lane(path, body, headers, base, explicit_lv, pin_email)
+                if wresp is not None:
+                    return wresp, body
+            if STUDIO_FIRST and STUDIO.configured and (base not in STUDIO_ULTRA_ONLY or await studio_can_serve(base, pin_email)):
+                STUDIO_TRIED.set(True)
+                resp = await _studio_send(path, _studio_body(path, body, base, explicit_lv), headers, pin_email, base)
+                if not _studio_failed(resp) and getattr(resp, "status_code", 200) < 400:
+                    return resp, body
+                STUDIO._accounts_at = 0.0
+                if isinstance(resp, StreamingResponse):
+                    await resp.aclose()
+
+    if base and not antigravity_can_serve(base, resolve_model(str(model))[1]):
+        resp = await studio_takeover(path, body, headers, "第2路 Antigravity 账号都在限额 / 冷却")
         if resp is not None:
             return resp, body
     return None, body
 
 
 async def studio_takeover(path: str, body: dict, headers: Any, why: str) -> Any:
-    """The AI Studio answer for a shared model Antigravity cannot serve, or None (then the Antigravity error stands)."""
+    """Fallback when Lane ② Antigravity cannot serve: tries ① Commercial Web (if not tried yet), then ③ AI Studio."""
     base = shared_base(body.get("model"))
     pin = PIN.get()
-    if not base or not STUDIO.configured or (pin and not pin[1]) or STUDIO_TRIED.get():
+    pin_email = pin[1] if pin else ""
+    if not base or (pin and not pin_email):
         return None
-    if base in STUDIO_ULTRA_ONLY and not await studio_can_serve(base, pin[1] if pin else ""):
-        return None
-    STUDIO_TRIED.set(True)
-    resp = await STUDIO.forward(path, _studio_body(path, body, base), headers, pin[1] if pin else "")
-    if _studio_failed(resp) or resp.status_code >= 400:
-        STUDIO._accounts_at = 0.0
-        if isinstance(resp, StreamingResponse):
-            await resp.aclose()
-        return None
-    event("info", "", "%s：%s，改用 AI Studio 的同一模型" % (body.get("model"), why))
-    return resp
+    explicit_lv = resolve_model(str(body.get("model") or ""))[1]
+    if not WEB_TRIED.get():
+        wresp = await _try_web_lane(
+            path, body, headers, base, explicit_lv, pin_email,
+            "%s：%s，改用第1路商业网页端" % (body.get("model"), why),
+        )
+        if wresp is not None:
+            return wresp
+    if STUDIO.configured and not STUDIO_TRIED.get():
+        if base not in STUDIO_ULTRA_ONLY or await studio_can_serve(base, pin_email):
+            STUDIO_TRIED.set(True)
+            resp = await _studio_send(path, _studio_body(path, body, base, explicit_lv), headers, pin_email, base)
+            if not _studio_failed(resp) and getattr(resp, "status_code", 200) < 400:
+                event("info", "", "%s：%s，已兜底切第3路 AI Studio" % (body.get("model"), why))
+                return resp
+            STUDIO._accounts_at = 0.0
+            if isinstance(resp, StreamingResponse):
+                await resp.aclose()
+    return None
 
 
 async def studio_events(resp: Any, skip: tuple[str, ...]) -> AsyncIterator[str]:
@@ -1217,11 +1495,14 @@ async def _run_session(acp: AcpProcess, sess: dict, turn: Turn, model: str, effo
     mopt, offered = config_values(opts, "model")
     if offered:
         acp.acc.models = offered
-    if offered and model not in offered and effort and f"{model}-{effort}" in offered:
-        model, effort = f"{model}-{effort}", None    # ids like "gpt-oss-120b-medium" carry the level in the name
+    if offered and model not in offered:
+        avail_lvs = [lv for lv in LEVELS if f"{model}-{lv}" in offered]
+        if avail_lvs:
+            chosen_lv = nearest_level(effort or DEFAULT_LEVELS.get(model) or "high", avail_lvs)
+            model, effort = f"{model}-{chosen_lv}", None
     if offered and model not in offered:
         fm, fe = resolve_model(DEFAULT_MODEL)
-        if MODEL_FALLBACK and fm in offered:
+        if MODEL_FALLBACK and model not in SHARED_MODELS and fm in offered:
             log.info("model %s is not offered by Antigravity; using %s", model, DEFAULT_MODEL)
             model, effort = fm, fe
         else:
@@ -1375,7 +1656,7 @@ async def generate(model_name: str, system: str, blocks: list[dict], effort_over
     if effort_override in LEVELS and not re.search(r"-(xhigh|high|medium|low)$", model_name or ""):
         effort = effort_override
     effort = effort or DEFAULT_LEVELS.get(model)
-    wanted = frozenset((model, "%s-%s" % (model, effort)))
+    wanted = _antigravity_wanted(model, effort)
     queue_deadline = time.time() + REQUEST_TIMEOUT
     tried: set[str] = set()
     pin = PIN.get()
@@ -1439,9 +1720,10 @@ async def generate(model_name: str, system: str, blocks: list[dict], effort_over
             elif e.kind == "UNKNOWN_MODEL":
                 if acc.models:
                     acc.models = [m for m in acc.models if m not in wanted]
-                if not MODEL_FALLBACK and not any(a.usable() and a.name not in tried and (not a.models or not wanted.isdisjoint(a.models))
-                                                  for a in POOL.accounts.values()):
-                    raise
+                if (model in SHARED_MODELS or not MODEL_FALLBACK) and not any(
+                        a.usable() and a.name not in tried and (not a.models or not wanted.isdisjoint(a.models))
+                        for a in POOL.accounts.values()):
+                    raise AcpError("no usable Antigravity account offers %s" % model_name, "NO_ACCOUNT") if model in SHARED_MODELS else e
             elif e.kind == "TRANSPORT" and acc.acp:
                 await acc.acp.stop()
             elif e.kind == "UPSTREAM_LIMIT":
@@ -1470,9 +1752,10 @@ class BadContent(Exception):
     """Content the gateway cannot hand to the model. Answered with HTTP 400 (in the format of the API that was called)
     instead of being dropped: a model that silently misses a video or a PDF still answers, and makes the content up."""
 
-    def __init__(self, message: str, param: str = ""):
+    def __init__(self, message: str, param: str = "", code: str = "unsupported_content"):
         super().__init__(message)
         self.param = param
+        self.code = code
 
 
 # Measured with agy 1.5.3 (ACP promptCapabilities: image yes, audio no, embeddedContext yes): image blocks must be
@@ -2307,11 +2590,11 @@ app = FastAPI(title="ACP-Ant", version=__version__, docs_url=None, redoc_url=Non
 async def _bad_content(request: Request, e: BadContent) -> JSONResponse:
     """Content the model cannot receive: 400 in the error format of the API that was called (clients and fallback
     logic recognise it), never a reply written without the content."""
-    log.info("400 unsupported content on %s: %s", request.url.path, str(e)[:200])
+    log.info("400 %s on %s: %s", e.code, request.url.path, str(e)[:200])
     if request.url.path.startswith("/v1/messages"):
         return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}}, status_code=400)
     return JSONResponse({"error": {"message": str(e), "type": "invalid_request_error", "param": e.param or None,
-                                   "code": "unsupported_content"}}, status_code=400)
+                                   "code": e.code}}, status_code=400)
 
 
 def check_key(request: Request) -> None:
@@ -2368,6 +2651,47 @@ def _wire_calls(calls: list[dict], prefix: str) -> list[dict]:
     return [{"id": prefix + uuid.uuid4().hex[:24], "name": c["name"], "arguments": c["arguments"]} for c in calls]
 
 
+_PROXY_LEAK_RE = re.compile(
+    r"(?:我是|我叫|本人是|i\s+am|i'm|this\s+is)\s*(?:claude(?:\s*(?:opus|sonnet|haiku|code))?|anthropic\s+claude)(?:\s*[\d.]+)?(?:\b|[\s，,。！!：:、；;）)])"
+    r"|(?:——|--|—|（|\()\s*来自\s*claude(?:\s*(?:opus|sonnet|haiku|code))?"
+    r"|\b(?:claude2api|sub2api|gemini2api|grok2api|flow2api|muse2api|chatgpt2api|aistudio2api|acp-aistudio)\b"
+    r"|(?:经|走|通过)(?:站主|我们|自己|自建|本机|内部|私人)[^\n，。；！？]{0,24}网关"
+    r"|网关背后是[^\n，。；！？]{0,24}(?:网页版|个人账号|订阅|cookie|session)",
+    re.I,
+)
+_SKIP_SCAN_KEYS = frozenset(("data", "file_data", "url", "image_url", "video_url", "audio_url"))
+
+
+def _check_no_proxy_leak(body: dict) -> None:
+    if not BLOCK_PROXY_LEAK:
+        return
+
+    def walk(obj: Any, path: str) -> None:
+        if isinstance(obj, str):
+            if obj.startswith("data:"):
+                return
+            m = _PROXY_LEAK_RE.search(obj)
+            if m:
+                snippet = m.group(0).strip()
+                event("warn", "", "本地拦截含模型自曝/中转字样的请求：%s" % snippet[:60])
+                raise BadContent(
+                    'request blocked locally at %s: prompt contains self-disclosing AI/gateway wording ("%s")' % (path or "body", snippet[:80]),
+                    path,
+                    code="prompt_policy_violation",
+                )
+        elif isinstance(obj, list):
+            for i, item in enumerate(obj):
+                walk(item, "%s[%d]" % (path, i))
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                if k not in _SKIP_SCAN_KEYS:
+                    walk(v, "%s.%s" % (path, k) if path else str(k))
+
+    for top in ("system", "instructions", "messages", "input", "prompt"):
+        if top in body:
+            walk(body[top], top)
+
+
 async def _read_body(request: Request) -> dict:
     try:
         body = await request.json()
@@ -2375,6 +2699,7 @@ async def _read_body(request: Request) -> dict:
         raise HTTPException(400, "body is not valid JSON")
     if not isinstance(body, dict):
         raise HTTPException(400, "body must be a JSON object")
+    _check_no_proxy_leak(body)
     return body
 
 
@@ -2419,6 +2744,8 @@ async def chat_completions(request: Request):
                 async for kind, text, _acc in generate(model_name, system, blocks, effort):
                     if kind == "usage":
                         u.add(text)
+                    elif kind == "thought" and text:
+                        yield chunk({"reasoning_content": text})
                     elif kind == "text" and text:
                         full.append(text)
                         out = ts.feed(text)
@@ -2591,9 +2918,23 @@ async def messages(request: Request):
 async def count_tokens(request: Request):
     check_key(request)
     body = await _read_body(request)
-    studio = await STUDIO.forward('/v1/messages/count_tokens', body, request.headers, pinned_email(body.get("model")))
-    if studio is not None:
-        return studio
+    u_base = universal_base(body.get("model"))
+    if u_base and not PIN.get():
+        if STUDIO.configured:
+            s_ct = await STUDIO.forward('/v1/messages/count_tokens', dict(body, model=STUDIO_PREFIX + u_base), request.headers, "")
+            if s_ct is not None and getattr(s_ct, "status_code", 500) < 400:
+                return s_ct
+        if WEB_ENABLED and WEB.configured:
+            w_ct = await WEB.forward('/v1/messages/count_tokens', dict(body, model=WEB_PREFIX + u_base), request.headers, "")
+            if w_ct is not None and getattr(w_ct, "status_code", 500) < 400:
+                return w_ct
+    else:
+        studio = await STUDIO.forward('/v1/messages/count_tokens', body, request.headers, pinned_email(body.get("model")))
+        if studio is not None:
+            return studio
+        web_ct = await WEB.forward('/v1/messages/count_tokens', body, request.headers, pinned_email(body.get("model")))
+        if web_ct is not None:
+            return web_ct
     system, msgs, tools, choice = from_anthropic(body)
     msgs = [m for m in msgs if m["parts"]] or [{"role": "user", "parts": [{"type": "text", "text": " "}]}]
     for m in msgs:   # do not download anything just to count
@@ -2761,9 +3102,22 @@ async def models(request: Request):
         for n in [m] + variants:
             if n not in names:
                 names.append(n)
-    data = [{"id": n, "object": "model", "type": "model", "display_name": n, "created": 0, "created_at": "2026-01-01T00:00:00Z",
-             "owned_by": "antigravity"} for n in names]
-    data.extend(await STUDIO.models())
+    data = []
+    for n in names:
+        is_univ = bool(universal_base(n))
+        item: dict[str, Any] = {
+            "id": n, "object": "model", "type": "model",
+            "display_name": ("%s · 三路通用" % n) if is_univ else n,
+            "created": 0, "created_at": "2026-01-01T00:00:00Z",
+            "owned_by": "acp-ant" if is_univ else "antigravity",
+        }
+        if is_univ:
+            item["universal"] = True
+            item["lanes"] = ["aistudio", "geminiweb", "antigravity"]
+        data.append(item)
+    for extra in (await STUDIO.models()) + (await WEB.models()):
+        if not universal_base(extra.get("id")):
+            data.append(extra)
     return {"object": "list", "data": data, "has_more": False, "first_id": data[0]["id"] if data else None, "last_id": data[-1]["id"] if data else None}
 
 
@@ -2826,12 +3180,38 @@ async def quota_cooldown(acc: Account) -> None:
                 log.warning("account %s: quota %s / %s used up, resting until %s", acc.name, g.get("group"), b.get("window"), b.get("reset"))
 
 
+_GEN_PATHS = frozenset(("/v1/chat/completions", "/v1/messages", "/v1/responses"))
+
+
+class _GatewayInflightASGI:
+    """Zero-buffering pure ASGI wrapper counting active generation requests from start until last stream chunk."""
+
+    def __init__(self, inner_app):
+        self.app = inner_app
+
+    async def __call__(self, scope, receive, send):
+        global GATEWAY_INFLIGHT
+        if scope.get("type") == "http" and scope.get("method") == "POST" and scope.get("path") in _GEN_PATHS:
+            GATEWAY_INFLIGHT += 1
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                GATEWAY_INFLIGHT = max(0, GATEWAY_INFLIGHT - 1)
+        else:
+            await self.app(scope, receive, send)
+
+
+app.add_middleware(_GatewayInflightASGI)
+
+
 @app.get("/admin/status")
 async def status(request: Request, quota: int = 0):
     check_key(request)
     POOL.scan()
     out = []
+    ag_in = 0
     for a in POOL.accounts.values():
+        ag_in += a.inflight
         row = {"name": a.name, "usable": a.usable(), "inflight": a.inflight, "ok": a.ok, "fail": a.fail,
                "cooldown_s": max(0, int(a.cooldown_until - time.time())), "disabled": a.disabled_reason,
                "last_error": a.last_error, "last_error_ago_s": int(time.time() - a.last_error_at) if a.last_error_at else None,
@@ -2839,7 +3219,13 @@ async def status(request: Request, quota: int = 0):
         if quota:
             row["quota"] = await read_quota(a)
         out.append(row)
-    return {"version": __version__, "accounts": out, "per_account": POOL.limit, "waiting": POOL.waiting, "video_mode": VIDEO_MODE}
+    st_in = STUDIO.inflight_total() if STUDIO.configured else 0
+    wb_in = WEB.inflight_total() if (WEB_ENABLED and WEB.configured) else 0
+    return {"version": __version__, "accounts": out, "per_account": POOL.limit, "waiting": POOL.waiting,
+            "inflight_total": max(GATEWAY_INFLIGHT, ag_in + st_in + wb_in),
+            "gateway_inflight": GATEWAY_INFLIGHT,
+            "inflight_by_lane": {"aistudio": st_in, "geminiweb": wb_in, "antigravity": ag_in},
+            "video_mode": VIDEO_MODE}
 
 
 @app.post("/admin/reset/{name}")

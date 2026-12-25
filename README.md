@@ -3,7 +3,8 @@
 把 Google 官方 **Antigravity CLI（`agy`）** 通过 **ACP 协议（Agent Client Protocol）** 变成标准的大模型接口：
 **OpenAI Chat Completions、OpenAI Responses、Anthropic Messages** 三种格式都支持，带**工具调用（function calling）**，Agent 和应用可以直接接入。
 支持**多个 Google 账号轮流使用，每个账号走自己的代理节点**。
-从 1.5.0 起还可以接入 **Google AI Studio 作为第二路来源**：同一个地址、同一个密钥，`aistudio/<模型名>` 走 AI Studio，其余走 Antigravity，同一个 Google 账号两边的额度都能用。
+从 1.5.0 起支持接入 **Google AI Studio（第二路）**，从 **1.6.0** 起新增 **Gemini 网页端「任务」模式额度池（第三路）** 与 **面板一键热切换全局输出模型**：
+同一个地址、同一个密钥，支持 **① 第三路网页端任务额度首选 → ② 第一路 Antigravity 次选 → ③ AI Studio 备选** 三层额度自动接力（全面支持 `Gemini Helium`、`Gemini 4 Neon`、`Gemini 4 Carbon` 等模型），在控制面板点一下即可实时切换全局输出模型与思考档位（免重启热生效）。
 
 - 用的是 Google 官方命令行程序和官方协议，不抓包、不反代网页登录凭据。
 - Codex CLI、OpenAI SDK、LangChain、Dify、Cline、OpenCode……只要支持 OpenAI 或 Anthropic 接口，填上地址、密钥和模型名就能用。

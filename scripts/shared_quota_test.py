@@ -3,6 +3,7 @@ and AI Studio ("aistudio/gemini-4-neon"). Fake AIStudio2API + fake Antigravity g
 Usage: python scripts/shared_quota_test.py"""
 import json, os, sys, tempfile, time
 from pathlib import Path
+os.environ.setdefault("AGY_UNIVERSAL_MODELS", ",")
 
 root = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent).resolve()
 sys.path.insert(0, str(root))
@@ -276,7 +277,7 @@ with tempfile.TemporaryDirectory() as d:
     ok(r.status_code == 200 and S['calls'][0]['account'] == 'main@example.invalid', 'pinned request switches to the same e-mail\'s AI Studio')
     reset(status={'gemini-4-neon': 429})
     r = chat('aistudio/gemini-4-neon', headers={'X-ACP-Account': 'g1'})
-    ok(r.status_code == 200 and G['calls'] == ['gemini-4-neon'], 'pinned aistudio/ request switches to the same account\'s Antigravity')
+    ok(r.status_code == 429 and G['calls'] == [], 'pinned prefixed aistudio/ request stays strictly on that single source')
 
     # ---- settings
     core.SHARED_MODELS = frozenset()          # what AGY_SHARED_MODELS="" gives

@@ -19,7 +19,8 @@ WORKDIR /app
 COPY requirements.txt /app/
 RUN pip install -r requirements.txt
 
-COPY acp_ant.py acp_panel.py panel.html studio_provider.py CHANGELOG.md /app/
+COPY acp_ant.py acp_panel.py panel.html studio_provider.py studio_watch.py web_provider.py web_login.py model_policy.py CHANGELOG.md /app/
+COPY carbon-lane3/ /app/carbon-lane3/
 COPY scripts/ /app/scripts/
 COPY docker/entrypoint.sh /usr/local/bin/acp-ant-entrypoint
 COPY docker/account.sh /usr/local/bin/account.sh

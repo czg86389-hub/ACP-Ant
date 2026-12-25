@@ -1,19 +1,36 @@
 # 账号目录（含 Google 登录凭据和代理密码）、网关密钥，永远不要提交
 accounts/
+aistudio/
+camoufox-bin/
+geminiweb/
+geminiweb-src/
 gateway.env
 *.env
 !gateway.env.example
 proxy.env
+studio.json
+geminiweb.json
 bin/
 venv/
 .venv/
 __pycache__/
 *.pyc
 *.log
+*.bak*
+backups/
+backup-*/
 
-# 面板和网关运行时生成的文件（含管理员密码哈希、初始密码、调用统计），不要提交
+# 第三路网页端运行时会话与账号数据，不要提交
+carbon-lane3/accounts/
+carbon-lane3/carbon-data/
+carbon-lane3/firefox-states/
+carbon-lane3/firefox-proxy.json
+carbon-lane3/stats.json
+
+# 面板和网关运行时生成的文件（含管理员密码哈希、初始密码、调用统计、本地模型策略），不要提交
 panel.json
 panel-initial-password.txt
+model_policy.json
 stats.json
 *.tmp
 

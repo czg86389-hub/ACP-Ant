@@ -111,7 +111,11 @@ fi
 "$ROOT/venv/bin/python" -m pip install -q --disable-pip-version-check -r "$SRC/requirements.txt" || die "装依赖失败（网络？能不能访问 pypi.org）"
 
 say "复制程序文件"
-install -m 644 "$SRC/acp_ant.py" "$SRC/acp_panel.py" "$SRC/panel.html" "$SRC/studio_provider.py" "$ROOT/"
+install -m 644 "$SRC/acp_ant.py" "$SRC/acp_panel.py" "$SRC/panel.html" "$SRC/studio_provider.py" "$SRC/studio_watch.py" "$SRC/web_provider.py" "$SRC/web_login.py" "$SRC/model_policy.py" "$SRC/CHANGELOG.md" "$ROOT/"
+mkdir -p "$ROOT/carbon-lane3/vendor"
+install -m 755 "$SRC/carbon-lane3/carbon_kit.py" "$SRC/carbon-lane3/lane3_bridge.py" "$ROOT/carbon-lane3/"
+install -m 644 "$SRC/carbon-lane3/ent_camoufox.py" "$ROOT/carbon-lane3/"
+install -m 644 "$SRC/carbon-lane3/vendor/"* "$ROOT/carbon-lane3/vendor/"
 sed -e "s#^ROOT=\${AGY_ROOT:-/opt/acp-ant}#ROOT=\${AGY_ROOT:-$ROOT}#" \
     -e "s#^AGY=\${AGY_BIN:-\$ROOT/bin/agy}#AGY=\${AGY_BIN:-${AGY_BIN:-$ROOT/bin/agy}}#" \
     "$SRC/scripts/account.sh" > "$ROOT/account.sh.tmp" && mv "$ROOT/account.sh.tmp" "$ROOT/account.sh"

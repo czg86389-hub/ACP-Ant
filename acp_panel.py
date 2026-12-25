@@ -16,6 +16,7 @@ also refreshes the Google token and proves the proxy and the login still work. O
 per account surfaces "verification required" before real traffic hits it.
 """
 from __future__ import annotations
+from pathlib import Path
 
 import asyncio
 import base64
@@ -38,6 +39,11 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response
+import sys as _sys
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in _sys.path:
+    _sys.path.insert(0, _HERE)
+import model_policy
 
 core: Any = None          # the acp_ant module (set by setup)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -634,7 +640,8 @@ async def api_logout():
     return resp
 
 
-STUDIO_FIELDS = ("account_id", "label", "email", "state", "ready", "models", "error", "disabled", "exit", "quota")
+STUDIO_FIELDS = ("account_id", "label", "email", "state", "ready", "models", "error", "disabled", "exit", "quota",
+                 "active_requests", "last_generation_ok_at", "week")
 
 
 def same_exit(email: str) -> tuple[str, str | None]:
@@ -647,18 +654,26 @@ def same_exit(email: str) -> tuple[str, str | None]:
 
 
 async def studio_view(accs: list[dict]) -> dict:
-    """AI Studio sessions next to the Antigravity accounts. A session is linked to an account only when both sides
-    verified the same Google e-mail themselves; several matches are shown as "choose one", never guessed. Sessions
-    without an Antigravity account are listed too. Studio reports no used / remaining numbers, so none are shown
-    and nothing is added to the Antigravity statistics."""
+    """AI Studio sessions linked by verified Google e-mail, including real-time inflight and daily/7d token usage."""
     studio = getattr(core, "STUDIO", None)
     if studio is None or (not studio.base and not studio.error):
-        return {"configured": False, "error": "", "accounts": [], "unlinked": []}
+        return {"configured": False, "error": "", "accounts": 0, "ready": 0, "inflight": 0,
+                "today": {"ok": 0, "fail": 0, "in": 0, "out": 0}, "unlinked": []}
     try:
-        rows, error = await studio.accounts()
+        try:
+            rows, error = await studio.accounts(panel=True)
+        except TypeError:
+            rows, error = await studio.accounts()
     except ImportError:
         rows, error = [], "缺少 httpx 依赖，AI Studio 通道没有启用"
-    rows = [{k: r.get(k) for k in STUDIO_FIELDS} for r in rows]
+    wcool = core.studio_watch.cooldowns() if hasattr(core, "studio_watch") else {}
+    clean_rows = []
+    for r in rows:
+        item = {k: r.get(k) for k in STUDIO_FIELDS}
+        em = str(item.get("email") or item.get("account_id") or "").lower()
+        item["watch_cooldown"] = wcool.get(em)
+        clean_rows.append(item)
+    rows = clean_rows
     linked: set[str] = set()
     for a in accs:
         a["studio"] = None
@@ -680,7 +695,80 @@ async def studio_view(accs: list[dict]) -> dict:
                 linked.update(r["account_id"] for r in same)
     return {"configured": studio.configured, "error": error or studio.error, "accounts": len(rows),
             "ready": sum(1 for r in rows if r.get("ready")),
+            "inflight": studio.inflight_total() if hasattr(studio, "inflight_total") else 0,
+            "today": studio.usage_totals() if hasattr(studio, "usage_totals") else {"ok": 0, "fail": 0, "in": 0, "out": 0},
             "unlinked": [r for r in rows if r["account_id"] not in linked]}
+
+
+WEB_FIELDS = ("account_id", "label", "email", "state", "ready", "models", "tier", "error", "disabled", "exit",
+              "requests", "errors", "active_requests", "last_used", "last_success_at")
+
+
+async def web_view(accs: list[dict], studio_unlinked: list[dict]) -> dict:
+    """Gemini Web (third lane) sessions linked by verified Google e-mail onto Antigravity cards AND AI-Studio-only cards."""
+    web = getattr(core, "WEB", None)
+    if web is None or (not web.base and not web.error):
+        return {"configured": False, "enabled": False, "error": "", "accounts": 0, "ready": 0, "pro_ready": 0,
+                "inflight": 0, "today": {"ok": 0, "fail": 0, "in": 0, "out": 0}, "unlinked": []}
+    if not getattr(core, "WEB_ENABLED", True):
+        for a in accs:
+            a["geminiweb"] = None
+            a["web_link"] = "disabled"
+        for s in studio_unlinked:
+            s["geminiweb"] = None
+            s["web_link"] = "disabled"
+        return {"configured": web.configured, "enabled": False, "error": "", "accounts": 0, "ready": 0, "pro_ready": 0,
+                "inflight": 0, "today": core.STATS.prefix_summary("web:", 1), "unlinked": []}
+    try:
+        rows, error = await web.accounts()
+    except ImportError:
+        rows, error = [], "缺少 httpx 依赖，Gemini 网页端通道没有启用"
+    clean_rows = []
+    for r in rows:
+        item = {k: r.get(k) for k in WEB_FIELDS}
+        em = str(item.get("email") or item.get("account_id") or "").lower()
+        item["active_requests"] = max(int(item.get("active_requests") or 0), web.inflight_of(em) if hasattr(web, "inflight_of") else 0)
+        clean_rows.append(item)
+    rows = clean_rows
+    linked: set[str] = set()
+
+    def attach(card: dict, email_val: str) -> None:
+        card["geminiweb"] = None
+        if not email_val:
+            card["web_link"] = "unknown_email"
+            return
+        same = [r for r in rows if str(r.get("email") or "").lower() == email_val]
+        chosen, why = web.match(rows, email_val)
+        if why in ("disabled", "not_ready") and len(same) == 1:
+            chosen = same[0]["account_id"]
+        if chosen:
+            card["geminiweb"] = next(r for r in rows if r["account_id"] == chosen)
+            card["web_link"] = "linked"
+            linked.update(r["account_id"] for r in same)
+        else:
+            card["web_link"] = "ambiguous" if why == "ambiguous" else "none"
+            if why == "ambiguous":
+                card["web_candidates"] = [r["account_id"] for r in same]
+                linked.update(r["account_id"] for r in same)
+
+    for a in accs:
+        em = (a.get("email") or (a["name"].lower() if "@" in a.get("name", "") else "")).strip().lower()
+        attach(a, em)
+    for s in studio_unlinked:
+        em = str(s.get("email") or "").strip().lower()
+        attach(s, em)
+
+    return {
+        "configured": web.configured,
+        "enabled": True,
+        "error": error or web.error,
+        "accounts": len(rows),
+        "ready": sum(1 for r in rows if r.get("ready")),
+        "pro_ready": sum(1 for r in rows if r.get("ready") and (model_policy.get_policy()["base"] if model_policy.get_policy()["enabled"] and "geminiweb" in model_policy.get_policy()["lanes"] else "gemini-helium") in (r.get("models") or [])),
+        "inflight": web.inflight_total() if hasattr(web, "inflight_total") else 0,
+        "today": core.STATS.prefix_summary("web:", 1),
+        "unlinked": [r for r in rows if r["account_id"] not in linked],
+    }
 
 
 VIEW_RE = re.compile(r"^g2a-[A-Za-z0-9_-]{16,64}$")
@@ -787,16 +875,44 @@ async def api_overview(request: Request):
     core.POOL.scan()
     accs = [account_view(a) for a in core.POOL.accounts.values()]
     studio = await studio_view(accs)
-    today = {"ok": 0, "fail": 0, "in": 0, "out": 0}
+    geminiweb = await web_view(accs, studio.get("unlinked") or [])
+    ag_today = {"ok": 0, "fail": 0, "in": 0, "out": 0}
     for a in accs:
-        for k in today:
-            today[k] += a["today"].get(k, 0)
-    return {"server": {"started": STARTED, "now": time.time(), "accounts": len(accs), "usable": sum(1 for a in accs if a["usable"]),
-                       "inflight": sum(a["inflight"] for a in accs), "waiting": core.POOL.waiting,
+        for k in ag_today:
+            ag_today[k] += int(a["today"].get(k, 0) or 0)
+    st_raw = studio.get("today") or {}
+    wb_raw = geminiweb.get("today") or {}
+    st_today = {k: int(st_raw.get(k, 0) or 0) for k in ("ok", "fail", "in", "out")}
+    wb_today = {k: int(wb_raw.get(k, 0) or 0) for k in ("ok", "fail", "in", "out")}
+    today = {
+        k: ag_today[k] + st_today[k] + wb_today[k]
+        for k in ("ok", "fail", "in", "out")
+    }
+    today["by_lane"] = {"aistudio": st_today, "geminiweb": wb_today, "antigravity": ag_today}
+
+    usable_ag = sum(1 for a in accs if a["usable"])
+    ag_inflight = sum(int(a["inflight"] or 0) for a in accs)
+    st_inflight = int(studio.get("inflight") or 0)
+    wb_inflight = int(geminiweb.get("inflight") or 0)
+    gw_inflight = int(getattr(core, "GATEWAY_INFLIGHT", 0) or 0)
+    total_inflight = max(gw_inflight, ag_inflight + st_inflight + wb_inflight)
+
+    ag_cap = usable_ag * core.POOL.limit
+    st_cap = int(studio.get("ready") or 0)
+    wb_cap = int(geminiweb.get("ready") or 0) if geminiweb.get("enabled", True) else 0
+    total_cap = ag_cap + st_cap + wb_cap
+
+    return {"server": {"started": STARTED, "now": time.time(), "accounts": len(accs), "usable": usable_ag,
+                       "inflight": total_inflight, "gateway_inflight": gw_inflight,
+                       "inflight_by_lane": {"aistudio": st_inflight, "geminiweb": wb_inflight, "antigravity": ag_inflight},
+                       "capacity": total_cap,
+                       "capacity_by_lane": {"aistudio": st_cap, "geminiweb": wb_cap, "antigravity": ag_cap},
+                       "waiting": core.POOL.waiting,
                        "per_account": core.POOL.limit, "per_account_default": core.PER_ACCOUNT, "require_proxy": core.REQUIRE_PROXY,
                        "agy": core.AGY, "root": core.ROOT, "initial_password": os.path.exists(init_pw_file()), "version": core.__version__,
                        "fusion": getattr(core, "__fusion__", "")},
-            "update": update_view(), "studio": studio,
+            "update": update_view(), "studio": studio, "geminiweb": geminiweb,
+            "model_policy": model_policy.panel_view(),
             "today": today, "accounts": accs, "settings": STATE["settings"]}
 
 
@@ -897,6 +1013,167 @@ async def api_studio_delete(email: str, request: Request):
         raise HTTPException(502, "AI Studio 会话没有删除成功：%s" % type(e).__name__)
     core.event("info", email, "已删除 AI Studio 会话（含登录状态）")
     return {"ok": True}
+
+
+@router.post("/panel/api/geminiweb/{email}/enabled")
+async def api_web_enabled(email: str, request: Request):
+    """Switch one Gemini Web session on or off, independently of Antigravity and AI Studio."""
+    require(request, True)
+    web = getattr(core, "WEB", None)
+    if web is None or not web.configured:
+        raise HTTPException(400, "这台网关没有接入 Gemini 网页端")
+    on = bool((await body_of(request)).get("enabled"))
+    try:
+        await web.set_enabled(email, on)
+    except KeyError:
+        raise HTTPException(404, "没有这个 Gemini 网页端会话：%s" % email)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, "Gemini 网页端开关没有改成功：%s" % str(e)[:160])
+    core.event("info", email, "Gemini 网页端已开启" if on else "Gemini 网页端已关闭（排法A第2顺位与 geminiweb/ 不再用它）")
+    return {"ok": True, "enabled": on}
+
+
+@router.delete("/panel/api/geminiweb/{email}")
+async def api_web_delete(email: str, request: Request):
+    require(request, True)
+    web = getattr(core, "WEB", None)
+    if web is None or not web.configured:
+        raise HTTPException(400, "这台网关没有接入 Gemini 网页端")
+    try:
+        await web.delete(email)
+    except KeyError:
+        raise HTTPException(404, "没有这个 Gemini 网页端会话：%s" % email)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, "Gemini 网页端会话删除失败：%s" % str(e)[:160])
+    core.event("info", email, "已删除 Gemini 网页端会话")
+    return {"ok": True}
+
+
+@router.post("/panel/api/geminiweb/sync")
+async def api_web_sync(request: Request):
+    require(request, True)
+    raise HTTPException(410, "一键派生已永久移除（避免与 AI Studio 会话互踢），请使用独立无痕窗口粘贴 Cookie 接入")
+
+
+GW_VIEW_RE = re.compile(r"^gwl-[A-Za-z0-9_-]{16,64}$")
+
+
+def _default_lane3_proxy() -> str:
+    p = Path(core.ROOT) / "carbon-lane3" / "firefox-proxy.json"
+    if p.is_file():
+        try:
+            return str(json.loads(p.read_text(encoding="utf-8")).get("proxy") or "").strip()
+        except Exception:
+            pass
+    return ""
+
+
+async def _resolve_account_proxy(email: str) -> str:
+    px = ""
+    if email:
+        _n, p0 = same_exit(email)
+        px = p0 or ""
+    if not px and email and getattr(core, "STUDIO", None) and core.STUDIO.configured:
+        px = await core.STUDIO.account_proxy(email)
+    return px or _default_lane3_proxy()
+
+
+@router.post("/panel/api/geminiweb/login")
+async def api_web_login_start(request: Request):
+    require(request, True)
+    web = getattr(core, "WEB", None)
+    if web is None or not web.configured:
+        raise HTTPException(400, "这台网关没有接入 Gemini 网页端")
+    body = await body_of(request)
+    email = str(body.get("email") or "").strip().lower()
+    proxy = str(body.get("proxy") or "").strip()
+    kind = str(body.get("kind") or "").strip().lower()
+    if not proxy:
+        proxy = await _resolve_account_proxy(email)
+    from web_login import WEB_LOGIN
+    try:
+        res = await WEB_LOGIN.start(email, proxy, web, kind=kind)
+    except ValueError as e:
+        raise HTTPException(400, str(e)[:240])
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, "打开服务器浏览器失败：%s" % str(e)[:220])
+    note = ("（独立出口 %s %s）" % (res.get("exit_ip"), res.get("country"))) if res.get("exit_ip") else ""
+    core.event("info", email or "新账号", "打开独立服务器浏览器登录 Gemini 网页端" + note)
+    return res
+
+
+@router.get("/panel/api/geminiweb/login/{view}")
+async def api_web_login_state(view: str, request: Request):
+    require(request)
+    if not GW_VIEW_RE.match(view):
+        raise HTTPException(400, "bad view")
+    from web_login import WEB_LOGIN
+    try:
+        st = WEB_LOGIN.state(view)
+    except KeyError:
+        raise HTTPException(404, "没有这个登录窗口")
+    if st.get("state") == "done":
+        core.event("info", st.get("email") or "", "Gemini 网页端已在独立服务器浏览器完成登录")
+    return st
+
+
+@router.delete("/panel/api/geminiweb/login/{view}")
+async def api_web_login_cancel(view: str, request: Request):
+    require(request, True)
+    if GW_VIEW_RE.match(view):
+        from web_login import WEB_LOGIN
+        await WEB_LOGIN.cancel(view)
+    return {"ok": True}
+
+
+@router.websocket("/panel/api/geminiweb/login-view/{view}")
+async def ws_web_login_view(websocket: WebSocket, view: str):
+    origin = websocket.headers.get("origin", "")
+    host = websocket.headers.get("x-forwarded-host") or websocket.headers.get("host") or ""
+    if (not _valid(websocket.cookies.get(COOKIE, "")) or not GW_VIEW_RE.match(view)
+            or not origin or origin.split("://", 1)[-1] != host):
+        await websocket.close(code=4403)
+        return
+    await websocket.accept()
+    from web_login import WEB_LOGIN
+    try:
+        await WEB_LOGIN.relay(websocket, view)
+    except Exception as e:  # noqa: BLE001
+        core.log.warning("geminiweb login view relay ended: %s", type(e).__name__)
+    finally:
+        try:
+            await websocket.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+@router.post("/panel/api/geminiweb/bind")
+async def api_web_bind(request: Request):
+    require(request, True)
+    web = getattr(core, "WEB", None)
+    if web is None or not web.configured:
+        raise HTTPException(400, "这台网关没有接入 Gemini 网页端")
+    body = await body_of(request)
+    email = str(body.get("email") or "").strip().lower()
+    kind = str(body.get("kind") or "").strip().lower()
+    cid = str(body.get("cid") or "").strip()
+    cookies = body.get("cookies")
+    if not cookies:
+        raise HTTPException(400, "请先粘贴 Cookie")
+    proxy = str(body.get("proxy") or "").strip()
+    if not proxy and email:
+        _n, px = same_exit(email)
+        proxy = px or ""
+    if not proxy and email and getattr(core, "STUDIO", None) and core.STUDIO.configured:
+        proxy = await core.STUDIO.account_proxy(email)
+    try:
+        res = await web.bind_cookies(cookies, email, proxy, kind=kind, cid=cid)
+    except ValueError as e:
+        raise HTTPException(400, str(e)[:240])
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, "接入 Gemini 网页端失败：%s" % str(e)[:200])
+    core.event("info", res.get("email") or email, "已粘贴 Cookie 接入 Gemini 网页端")
+    return res
 
 
 @router.post("/panel/api/accounts/{name}/quota")
@@ -1034,10 +1311,9 @@ async def api_login_finish(name: str, request: Request):
 
 @router.post("/panel/api/accounts/{name}/login/token")
 async def api_login_token(name: str, request: Request):
-    """Log an account in with a Google refresh_token instead of the browser flow. The token goes straight into the
-    account's own login file (mode 600) and is never logged or sent back; `agy models` then proves it works. If it
-    does not, the previous login file is put back."""
+    """Disabled per operator policy: only OAuth authorization is allowed."""
     require(request, True)
+    raise HTTPException(403, "Refresh Token 添加/登录方式已取消，请使用 OAuth 授权登录")
     home = home_of(name)
     if not os.path.isdir(home):
         raise HTTPException(404, "没有这个账号：%s" % name)
@@ -1157,12 +1433,20 @@ async def api_connect(request: Request):
     for m in core.POOL.models_seen:
         if m not in names:
             names.append(m)
+    is_univ = getattr(core, "universal_base", lambda _m: "")
     try:
-        studio_models = [m["id"] for m in await core.STUDIO.models()]
+        studio_models = [m["id"] for m in await core.STUDIO.models() if not is_univ(m["id"])]
     except Exception:  # noqa: BLE001   (the Antigravity list must not depend on the second source)
         studio_models = []
-    return {"base": base, "openai": base + "/v1", "anthropic": base, "key": core.API_KEY, "models": names + studio_models,
-            "antigravity_models": names, "studio_models": studio_models, "default_model": core.DEFAULT_MODEL}
+    try:
+        web_models = [m["id"] for m in await core.WEB.models() if not is_univ(m["id"])] if getattr(core, "WEB", None) else []
+    except Exception:  # noqa: BLE001
+        web_models = []
+    return {"base": base, "openai": base + "/v1", "anthropic": base, "key": core.API_KEY,
+            "models": names + studio_models + web_models,
+            "universal_models": sorted(getattr(core, "UNIVERSAL_MODELS", ())),
+            "antigravity_models": names, "studio_models": studio_models, "web_models": web_models,
+            "default_model": model_policy.get_policy()["full_model"]}
 
 
 @router.post("/panel/api/test")
@@ -1172,13 +1456,14 @@ async def api_test(request: Request):
     prompt = str(body.get("prompt") or "").strip()
     if not prompt:
         raise HTTPException(400, "请输入要测试的内容")
-    model = str(body.get("model") or core.DEFAULT_MODEL)
+    model = str(body.get("model") or model_policy.get_policy()["full_model"])
+    email = str(body.get("email") or "").strip().lower()
+    lane = str(body.get("lane") or "").strip().lower()
     t0 = time.time()
-    if core.is_studio_model(model):
-        # same path a client takes: the explicit aistudio/ model goes to the Studio source, nothing is remapped
-        email = str(body.get("email") or "").strip().lower()
-        r = await core.STUDIO.forward("/v1/chat/completions", {"model": model, "stream": False,
-                                                                "messages": [{"role": "user", "content": prompt}]}, None, email)
+
+    def _parse_upstream_resp(r, default_src: str) -> dict:
+        src = (r.headers.get("x-acp-provider") or default_src).lower()
+        src_label = "Gemini 网页端" if src == "geminiweb" else ("AI Studio" if src == "aistudio" else "Antigravity")
         try:
             data = json.loads(bytes(r.body).decode("utf-8", "replace"))
         except ValueError:
@@ -1187,24 +1472,46 @@ async def api_test(request: Request):
         if r.status_code != 200:
             err = data.get("error") if isinstance(data, dict) else None
             msg = (err.get("message") if isinstance(err, dict) else err) or "HTTP %s" % r.status_code
-            return {"ok": False, "error": "AI Studio：%s" % str(msg)[:300], "seconds": seconds, "source": "aistudio"}
+            return {"ok": False, "error": "%s：%s" % (src_label, str(msg)[:300]), "seconds": seconds, "source": src}
         try:
             text = data["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError, TypeError):
             text = ""
-        return {"ok": True, "text": text, "account": r.headers.get("x-acp-upstream-account") or "", "seconds": seconds,
-                "model": model, "source": "aistudio"}
-    system, blocks = core.to_acp("", [{"role": "user", "parts": [{"type": "text", "text": prompt}]}], [], "auto")
-    parts, account = [], ""
+        return {"ok": True, "text": text, "account": r.headers.get("x-acp-upstream-account") or "",
+                "seconds": seconds, "model": model, "source": src}
+
+    req_body = {"model": model, "stream": False, "messages": [{"role": "user", "content": prompt}]}
+    hdrs: dict[str, str] = {}
+    if lane in ("aistudio", "geminiweb", "antigravity"):
+        hdrs["x-acp-lane"] = lane
+    tok_pin = core.PIN.set(None)
     try:
-        async for kind, text, acc in core.generate(model, system, blocks):
-            account = acc
-            if kind == "text":
-                parts.append(text)
-    except core.AcpError as e:
-        return {"ok": False, "error": "%s：%s" % (e.kind, e), "seconds": round(time.time() - t0, 1)}
-    return {"ok": True, "text": "".join(parts), "account": account, "seconds": round(time.time() - t0, 1), "model": model,
-            "source": "antigravity"}
+        if email:
+            core.POOL.scan()
+            names = [a.name for a in core.POOL.accounts.values() if core.account_email(a.home) == email]
+            core.PIN.set((names[0] if names else "", email))
+        dispatched, run_body = await core.dispatch("/v1/chat/completions", req_body, hdrs)
+        if dispatched is not None:
+            return _parse_upstream_resp(dispatched, "aistudio")
+        run_model = str(run_body.get("model") or model)
+        run_effort = run_body.get("reasoning_effort")
+        system, blocks = core.to_acp("", [{"role": "user", "parts": [{"type": "text", "text": prompt}]}], [], "auto")
+        parts, account = [], ""
+        try:
+            async for kind, text, acc in core.generate(run_model, system, blocks, run_effort):
+                account = acc
+                if kind == "text":
+                    parts.append(text)
+        except core.AcpError as e:
+            take = await core.studio_takeover("/v1/chat/completions", run_body, hdrs, "Antigravity 没能回答（%s）" % e.kind) \
+                if e.kind in core.SHARED_FALLBACK_KINDS else None
+            if take is not None:
+                return _parse_upstream_resp(take, "aistudio")
+            return {"ok": False, "error": "%s：%s" % (e.kind, e), "seconds": round(time.time() - t0, 1), "source": "antigravity"}
+        return {"ok": True, "text": "".join(parts), "account": account, "seconds": round(time.time() - t0, 1),
+                "model": model, "source": "antigravity"}
+    finally:
+        core.PIN.reset(tok_pin)
 
 
 @router.get("/panel/api/proxies")
@@ -1244,9 +1551,40 @@ async def api_settings(request: Request):
             raise HTTPException(400, "每个账号同时请求数只能是 1–%d" % MAX_PER_ACCOUNT)
         s["per_account"] = n
         core.POOL.set_limit(n)
+    if "forced_model" in body or "forced_effort" in body:
+        cur_p = model_policy.get_policy()
+        nb = str(body.get("forced_model") if "forced_model" in body else cur_p["base"]).strip()
+        ne = str(body.get("forced_effort") if "forced_effort" in body else cur_p["effort"]).strip()
+        try:
+            new_p = model_policy.set_policy(nb, ne)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        s["forced_model"], s["forced_effort"] = new_p["base"], new_p["effort"]
+        if getattr(core, "WEB", None) is not None:
+            core.WEB._accounts_at = 0.0
     save_state()
     core.event("info", "", "修改了设置：%s" % json.dumps(s, ensure_ascii=False))
-    return {"ok": True, "settings": s}
+    return {"ok": True, "settings": s, "model_policy": model_policy.panel_view()}
+
+
+@router.post("/panel/api/model-policy")
+async def api_model_policy(request: Request):
+    require(request, True)
+    body = await body_of(request)
+    cur_p = model_policy.get_policy()
+    nb = str(body.get("base") if "base" in body else cur_p["base"]).strip()
+    ne = str(body.get("effort") if "effort" in body else cur_p["effort"]).strip()
+    try:
+        new_p = model_policy.set_policy(nb, ne)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    STATE["settings"]["forced_model"] = new_p["base"]
+    STATE["settings"]["forced_effort"] = new_p["effort"]
+    save_state()
+    if getattr(core, "WEB", None) is not None:
+        core.WEB._accounts_at = 0.0
+    core.event("info", "", "已切换全局输出模型为：%s（%s）" % (new_p["short_label"], new_p["full_model"] if new_p["enabled"] else "passthrough"))
+    return {"ok": True, "model_policy": model_policy.panel_view()}
 
 
 @router.post("/panel/api/password")

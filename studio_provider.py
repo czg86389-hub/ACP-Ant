@@ -36,7 +36,8 @@ LOCALES = {'US': 'en-US', 'GB': 'en-GB', 'CA': 'en-CA', 'AU': 'en-AU', 'SG': 'en
 
 DEFAULT_TIMEOUT = int(os.environ.get('AGY_REQUEST_TIMEOUT') or 290)
 _LEVEL_RE = re.compile(r'^(.+?)-(xhigh|high|medium|low)$', re.I)
-_GEMINI4_RE = re.compile(r'^gemini[\s_-]*4(?:\.0)?[\s_-]*(hydrogen|neon|carbon|argon)(?:[\s_-]+(xhigh|high|medium|low))?$', re.I)
+_GEMINI4_RE = re.compile(r'^gemini[\s_-]*(?:4(?:\.0)?[\s_-]*)?(hydrogen|neon|carbon|argon)(?:[\s_-]+(xhigh|high|medium|low))?$', re.I)
+_HELIUM_RE = re.compile(r'^gemini[\s_-]*(?:4(?:\.0)?[\s_-]*)?helium(?:[\s_-]+(xhigh|high|medium|low))?$', re.I)
 
 
 def is_studio_model(model):
@@ -52,6 +53,9 @@ def normalize_studio_model(model):
     if s.lower().startswith('models/'):
         s = s[7:].strip()
     s = re.sub(r'\s*[（(]\s*(xhigh|high|medium|low)\s*[)）]\s*$', r'-\1', s, flags=re.I)
+    mh = _HELIUM_RE.match(s)
+    if mh:
+        return 'gemini-helium', (mh.group(1).lower() if mh.group(1) else None)
     mg = _GEMINI4_RE.match(s)
     if mg:
         return 'gemini-4-' + mg.group(1).lower(), (mg.group(2).lower() if mg.group(2) else None)
@@ -98,7 +102,13 @@ class _StudioBody:
         if self.owner.closed:
             raise StopAsyncIteration
         try:
-            return await self.iterator.__anext__()
+            chunk = await self.iterator.__anext__()
+            if self.owner._on_chunk is not None and chunk:
+                try:
+                    self.owner._on_chunk(chunk)
+                except Exception:
+                    pass
+            return chunk
         except BaseException:
             await self.aclose()
             raise
@@ -108,8 +118,10 @@ class _StudioBody:
 
 
 class StudioStreamingResponse(StreamingResponse):
-    def __init__(self, upstream, client, **kwargs):
+    def __init__(self, upstream, client, on_close=None, on_chunk=None, **kwargs):
         self.upstream, self.client = upstream, client
+        self._on_close = on_close
+        self._on_chunk = on_chunk
         self.closed = False
         super().__init__(_StudioBody(self), **kwargs)
 
@@ -117,6 +129,12 @@ class StudioStreamingResponse(StreamingResponse):
         if self.closed:
             return
         self.closed = True
+        if self._on_close is not None:
+            try:
+                self._on_close()
+            except Exception:
+                pass
+            self._on_close = None
         with anyio.CancelScope(shield=True):
             try:
                 await self.upstream.aclose()
@@ -163,6 +181,11 @@ class StudioProvider:
         self.bindings = {}            # kept for interface compatibility: AIStudio2API ids are e-mails, never duplicated
         self._models, self._models_at = [], 0.0
         self._accounts, self._accounts_at, self._accounts_error = [], 0.0, ''
+        self._usage_totals = {'ok': 0, 'fail': 0, 'in': 0, 'out': 0, 'total_tokens': 0, 'requests': 0}
+        self._usage_stale = True
+        self._inflight_total = 0
+        self._inflight_by_email = {}
+        self._last_ok_at = {}
         self._lock = asyncio.Lock()
         self.logins = {}
         self._service_start_at = 0.0
@@ -170,6 +193,41 @@ class StudioProvider:
         self.heals = {}               # e-mail -> {'at': time of the last automatic page restart, 'count': restarts in a row}
         self._heal_lock = asyncio.Lock()
         self.on_event = None          # set by the panel: on_event(email, text) adds a line to the activity log
+
+    def _enter_inflight(self, email=''):
+        acct = (email or '').strip().lower()
+        self._inflight_total += 1
+        if acct:
+            self._inflight_by_email[acct] = self._inflight_by_email.get(acct, 0) + 1
+        released = False
+
+        def release(ok=False):
+            nonlocal released
+            if released:
+                return
+            released = True
+            self._inflight_total = max(0, self._inflight_total - 1)
+            if acct:
+                nxt = max(0, self._inflight_by_email.get(acct, 0) - 1)
+                if nxt:
+                    self._inflight_by_email[acct] = nxt
+                else:
+                    self._inflight_by_email.pop(acct, None)
+                if ok:
+                    self._last_ok_at[acct] = time.time()
+            # Mark usage dirty for panel overview without busting hot-path routing cache
+            self._usage_stale = True
+
+        return release
+
+    def inflight_total(self):
+        return self._inflight_total
+
+    def inflight_of(self, email):
+        return self._inflight_by_email.get((email or '').strip().lower(), 0)
+
+    def usage_totals(self):
+        return dict(self._usage_totals)
 
     @property
     def configured(self):
@@ -212,7 +270,7 @@ class StudioProvider:
         return JSONResponse({'error': error}, status_code=status, headers={'X-ACP-Provider': 'aistudio'})
 
     # ------------------------------------------------------------------ generation
-    async def forward(self, path, body, incoming=None, email='', _retry=True):
+    async def forward(self, path, body, incoming=None, email='', _retry=True, timeout=None):
         if not is_studio_model(body.get('model')):
             return None
         native, level = normalize_studio_model(body['model'])
@@ -237,7 +295,7 @@ class StudioProvider:
             if not account:
                 return self._error(400, 'The requested account has no AI Studio session', 'invalid_account')
         try:
-            client = self._client()
+            client = self._client(timeout)
         except ImportError:
             return self._error(503, 'AI Studio integration requires the optional httpx dependency')
         payload = dict(body, model=native)     # AIStudio2API uses the real model id; prefix and -medium/-high suffix normalized here
@@ -246,7 +304,9 @@ class StudioProvider:
                 payload.setdefault('reasoning_effort', level)
             elif path == '/v1/responses':
                 payload['reasoning'] = {**(payload.get('reasoning') or {}), 'effort': (payload.get('reasoning') or {}).get('effort') or level}
-        upstream, transferred = None, False
+        track_inflight = (path != '/v1/messages/count_tokens')
+        release_inflight = self._enter_inflight(account) if track_inflight else (lambda ok=False: None)
+        upstream, transferred, ok_done = None, False, False
         try:
             upstream = await client.send(client.build_request('POST', path, json=payload,
                                                                headers=self._headers(incoming, account)), stream=True)
@@ -268,6 +328,7 @@ class StudioProvider:
                     raw = raw.replace(self.key.encode(), b'[REDACTED]')
                     log.warning('fail provider=aistudio model=%s status=%s', native, status)
                 else:
+                    ok_done = True
                     log.info('ok provider=aistudio model=%s status=%s', native, status)
                 reply = Response(raw, status_code=status, media_type=content_type, headers=headers)
                 if not (_retry and status in (403, 429, 503) and DENIED.search(raw.decode('utf-8', 'replace'))):
@@ -275,8 +336,8 @@ class StudioProvider:
             else:
                 log.info('ok provider=aistudio model=%s stream=1 status=%s', native, status)
                 headers.update({'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
-                response = StudioStreamingResponse(upstream, client, status_code=status, media_type=content_type,
-                                                   headers=headers)
+                response = StudioStreamingResponse(upstream, client, on_close=lambda: release_inflight(True),
+                                                   status_code=status, media_type=content_type, headers=headers)
                 transferred = True
                 return response
         except asyncio.CancelledError:
@@ -286,6 +347,7 @@ class StudioProvider:
             return self._error(502, 'AI Studio upstream connection or response failed', 'upstream_error')
         finally:
             if not transferred:
+                release_inflight(ok_done)
                 with anyio.CancelScope(shield=True):
                     try:
                         if upstream is not None:
@@ -295,7 +357,7 @@ class StudioProvider:
         # Google refused an account with code 7: restart its AI Studio page and try once more (see _heal_denied)
         healed = await self.heal_now()
         if healed and (not account or account in healed):
-            return await self.forward(path, body, incoming, email, _retry=False)
+            return await self.forward(path, body, incoming, email, _retry=False, timeout=timeout)
         return reply
 
     async def models(self):
@@ -324,25 +386,80 @@ class StudioProvider:
         return [dict(m) for m in self._models]
 
     # ------------------------------------------------------------------ accounts, quota facts, service
-    async def accounts(self, force=False):
+    @staticmethod
+    def _parse_usage_bucket(u):
+        u = u or {}
+        inp = int(u.get('input_tokens') or 0)
+        reasoning = int(u.get('reasoning_tokens') or 0)
+        reply = int(u.get('reply_tokens') or 0)
+        out = reasoning + reply
+        tot = int(u.get('total_tokens') or (inp + out))
+        if inp == 0 and out == 0 and tot > 0:
+            out = tot
+        ok = int(u.get('succeeded') or 0)
+        failed = int(u.get('failed') or 0)
+        rl = int(u.get('rate_limited') or 0)
+        return {
+            'requests': int(u.get('requests') or 0),
+            'succeeded': ok,
+            'failed': failed,
+            'canceled': int(u.get('canceled') or 0),
+            'rate_limited': rl,
+            'ok': ok,
+            'fail': failed + rl,
+            'input_tokens': inp,
+            'cached_tokens': int(u.get('cached_tokens') or 0),
+            'reasoning_tokens': reasoning,
+            'reply_tokens': reply,
+            'output_tokens': out,
+            'total_tokens': tot,
+            'in': inp,
+            'out': out,
+            'last_at': str(u.get('last_at') or ''),
+        }
+
+    def _overlay_live(self, rows):
+        out = []
+        for r in rows:
+            d = dict(r)
+            em = str(d.get('email') or d.get('account_id') or '').lower()
+            d['active_requests'] = self.inflight_of(em)
+            if not d.get('last_generation_ok_at') and em in self._last_ok_at:
+                d['last_generation_ok_at'] = datetime.fromtimestamp(self._last_ok_at[em], timezone.utc).isoformat()
+            out.append(d)
+        return out
+
+    async def accounts(self, force=False, panel=False):
         """[(row)], error. A row never contains a proxy, cookie or key."""
         if not self.configured:
             return [], self.error or NOT_CONFIGURED
         async with self._lock:
-            if not force and self._accounts_at and time.monotonic() - self._accounts_at < 20:
-                return [dict(r) for r in self._accounts], self._accounts_error
+            age = time.monotonic() - self._accounts_at if self._accounts_at else 999.0
+            ttl = (2.5 if self._usage_stale else 15.0) if panel else 20.0
+            if not force and self._accounts_at and age < ttl:
+                return self._overlay_live(self._accounts), self._accounts_error
             try:
                 client = await self._admin(20)
                 try:
                     accounts = (await client.get('/api/accounts')).json().get('accounts') or []
                     service = (await client.get('/api/status')).json()
                     cooldowns = (await client.get('/api/cooldowns')).json().get('cooldowns') or []
-                    start = quota_day_start()
+                    now_utc = datetime.now(timezone.utc)
+                    start = quota_day_start(now_utc)
+                    start_week = quota_day_start(now_utc - timedelta(days=6))
                     r = await client.get('/api/usage', params={'from': start.isoformat(),
-                                                                'to': datetime.now(timezone.utc).isoformat(),
+                                                                'to': now_utc.isoformat(),
                                                                 'tz': 'America/Los_Angeles'})
+                    rj = r.json() if r.status_code == 200 else {}
                     usage = {(g.get('key') or '').lower(): g for g in
-                             ((r.json().get('groups') or {}).get('account') or [])} if r.status_code == 200 else {}
+                             ((rj.get('groups') or {}).get('account') or [])}
+                    self._usage_totals = self._parse_usage_bucket(rj.get('totals') or {})
+                    rw = await client.get('/api/usage', params={'from': start_week.isoformat(),
+                                                                 'to': now_utc.isoformat(),
+                                                                 'tz': 'America/Los_Angeles'})
+                    rwj = rw.json() if rw.status_code == 200 else {}
+                    usage_week = {(g.get('key') or '').lower(): g for g in
+                                  ((rwj.get('groups') or {}).get('account') or [])}
                     if await self._heal_denied(client, accounts, cooldowns):
                         cooldowns = (await client.get('/api/cooldowns')).json().get('cooldowns') or []
                     ready = (service.get('accounts') or {}).get('ready', 0)
@@ -352,21 +469,26 @@ class StudioProvider:
                         log.warning('AI Studio generation service was stopped; started it (HTTP %s)', started.status_code)
                 finally:
                     await client.aclose()
-                self._accounts = [self._row(a, service, cooldowns, usage, start, self.heals.get(str(a['id']).lower()))
+                self._accounts = [self._row(a, service, cooldowns, usage, usage_week, start,
+                                            self.heals.get(str(a['id']).lower()), self._last_ok_at.get(str(a['id']).lower()))
                                   for a in accounts if isinstance(a, dict) and a.get('id')]
                 self._accounts_error = ''
+                self._usage_stale = False
             except Exception as exc:
                 log.warning('AI Studio account list unavailable: %s', type(exc).__name__)
                 self._accounts, self._accounts_error = [], 'AI Studio 服务暂时连不上'
             self._accounts_at = time.monotonic()
-            return [dict(r) for r in self._accounts], self._accounts_error
+            return self._overlay_live(self._accounts), self._accounts_error
 
-    @staticmethod
-    def _row(a, service, cooldowns, usage, start, heal=None):
+    @classmethod
+    def _row(cls, a, service, cooldowns, usage, usage_week, start, heal=None, last_ok_ts=None):
         email = str(a['id']).lower()
         state = a.get('state') or 'unknown'
         ready = bool(a.get('enabled')) and state in LIVE_STATES
-        used = usage.get(email) or {}
+        used_today = cls._parse_usage_bucket(usage.get(email) or {})
+        used_week = cls._parse_usage_bucket(usage_week.get(email) or {})
+        last_gen_ok = (used_today.get('last_at') or used_week.get('last_at')
+                       or (datetime.fromtimestamp(last_ok_ts, timezone.utc).isoformat() if last_ok_ts else ''))
         limits, denied = [], False
         for c in cooldowns:
             if (c.get('account_id') or '').lower() != email:
@@ -379,6 +501,9 @@ class StudioProvider:
                            'limit': int(m.group(1)) if m else None})
         return {'account_id': email, 'label': a.get('label') or email, 'email': email, 'state': state, 'ready': ready,
                 'disabled': not a.get('enabled'), 'models': sorted(a.get('models') or []),
+                'active_requests': int(a.get('active_requests') or 0),
+                'last_generation_ok_at': last_gen_ok,
+                'week': used_week,
                 'error': (str(a.get('message') or '')[:200] if not ready else
                           ('Google 一直拒绝这个账号的 AI Studio 请求（权限码 7），自动重启 %d 次没好；请用这个账号在浏览器打开'
                            ' aistudio.google.com 发一句话，看官网是否也报错' % heal['count'])
@@ -387,8 +512,7 @@ class StudioProvider:
                 'locale': a.get('locale') or '', 'timezone': a.get('timezone') or '',
                 'quota': {'source': 'aistudio', 'plan': a.get('benefit_tier') or '未知', 'available': ready,
                           'used': None, 'remaining': None, 'total': None,
-                          'used_today': {k: used.get(k, 0) for k in
-                                         ('requests', 'succeeded', 'failed', 'rate_limited', 'total_tokens')},
+                          'used_today': used_today, 'week': used_week,
                           'day_start': start.isoformat(), 'resets_at': (start + timedelta(days=1)).isoformat(),
                           'limits': limits, 'service_state': service.get('state')}}
 
@@ -477,6 +601,21 @@ class StudioProvider:
         if done:
             self._accounts_at = 0.0
         return done
+
+    async def account_proxy(self, email: str) -> str:
+        email = (email or "").strip().lower()
+        if not email or not self.configured:
+            return ""
+        try:
+            client = await self._admin(15)
+            try:
+                accounts = (await client.get("/api/accounts")).json().get("accounts") or []
+            finally:
+                await client.aclose()
+            a = next((x for x in accounts if str(x.get("id") or "").lower() == email), None)
+            return str((a or {}).get("proxy") or "").strip()
+        except Exception:
+            return ""
 
     def match(self, rows, email):
         email = (email or '').strip().lower()

@@ -112,6 +112,8 @@ details.small .chips{margin-top:6px}
     <button data-top="quotaAll">刷新全部额度</button>
     <button data-top="proxies">代理记录</button>
     <button onclick="addStudioModal()">＋ 接入 AI Studio</button>
+    <button onclick="addWebModal()">＋ 接入 Gemini 网页端</button>
+    <button id="modelTopBtn" onclick="modelModal()" style="border-color:var(--acc);font-weight:600" title="点击随时切换 ACP-Ant 全局输出模型与思考档位（立即热生效）">输出模型：<span id="curModelPill">Helium (High)</span></button>
     <button data-top="connect">接入信息</button>
     <button data-top="test">在线测试</button>
     <button data-top="settings">设置</button>
@@ -136,6 +138,8 @@ details.small .chips{margin-top:6px}
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let DATA = null, TIMER = null, CONNECT = null;
+function curPolicy() { return (DATA && DATA.model_policy) || {enabled: true, base: "gemini-helium", effort: "high", effective_effort: "high", full_model: "gemini-helium-high", short_label: "Helium 高档 (High)", pill_label: "Helium (High)", lanes: ["geminiweb", "antigravity", "aistudio"], catalog: [], efforts: []}; }
+function curPolicyLabel() { return curPolicy().short_label || "Helium 高档 (High)"; }
 
 async function api(path, opt = {}) {
   const r = await fetch("/panel/api" + path, {method: opt.method || (opt.body !== undefined ? "POST" : "GET"),
@@ -168,7 +172,7 @@ $("#pw").onkeydown = e => { if (e.key === "Enter") doLogin(); };
 
 async function start() {
   $("#loginView").style.display = "none"; $("#appView").style.display = "block";
-  await refresh(); clearInterval(TIMER); TIMER = setInterval(refresh, 10000);
+  await refresh(); clearInterval(TIMER); TIMER = setInterval(refresh, 4000);
 }
 async function refresh() {
   try {
@@ -180,16 +184,46 @@ async function refresh() {
 
 function render() {
   const s = DATA.server, t = DATA.today;
+  const ib = s.inflight_by_lane || {}, cb = s.capacity_by_lane || {}, lb = t.by_lane || {};
+  const stIn = ib.aistudio || 0, wbIn = ib.geminiweb || 0, agIn = ib.antigravity || 0;
+  const stCap = cb.aistudio ?? ((DATA.studio && DATA.studio.ready) || 0);
+  const wbCap = cb.geminiweb ?? ((DATA.geminiweb && DATA.geminiweb.enabled !== false && DATA.geminiweb.ready) || 0);
+  const agCap = cb.antigravity ?? (s.usable * s.per_account);
+  const totCap = s.capacity ?? (stCap + wbCap + agCap);
+
+  const gwOff = DATA.geminiweb && DATA.geminiweb.enabled === false;
+  const gwBig = !DATA.geminiweb || !DATA.geminiweb.configured ? "未接入" : gwOff ? "已暂停" : (DATA.geminiweb.ready || 0) + " / " + (DATA.geminiweb.accounts || 0);
+  const mp = curPolicy();
+  if ($("#curModelPill")) $("#curModelPill").textContent = mp.pill_label || "Helium (High)";
+  const gwSub = DATA.geminiweb && DATA.geminiweb.error ? '<span class="err">' + esc(DATA.geminiweb.error) + "</span>" :
+    gwOff ? "第三路当前已关闭" : "就绪 / 总数 · 首选主力（" + esc(mp.pill_label) + " 可用 " + ((DATA.geminiweb && DATA.geminiweb.pro_ready) || 0) + " 个）";
+
+  const stSub = DATA.studio && DATA.studio.error ? '<span class="err">' + esc(DATA.studio.error) + "</span>" :
+    (stIn > 0 ? '<span style="color:var(--ok);font-weight:600">正在处理 ' + stIn + " 个</span> · 就绪 / 总数" : "就绪 / 总数 · 第一顺位主力");
+
+  const reqParts = [];
+  if (lb.aistudio && (lb.aistudio.ok || lb.aistudio.fail)) reqParts.push("Studio " + lb.aistudio.ok);
+  if (lb.geminiweb && (lb.geminiweb.ok || lb.geminiweb.fail)) reqParts.push("网页 " + lb.geminiweb.ok);
+  if (lb.antigravity && (lb.antigravity.ok || lb.antigravity.fail)) reqParts.push("AG " + lb.antigravity.ok);
+  const reqSub = "成功 / 失败" + (reqParts.length ? " · " + esc(reqParts.join(" + ")) : "");
+
+  const totTok = (t.in || 0) + (t.out || 0);
+  const tokSub = "输入 / 输出（含思考）" + (totTok > 0 ? " · 共 " + esc(num(totTok)) : "");
+
+  const laneActiveParts = ["Studio " + stIn + "/" + stCap, "AG " + agIn + "/" + agCap];
+  if (!gwOff && DATA.geminiweb && DATA.geminiweb.configured) laneActiveParts.splice(1, 0, "网页 " + wbIn + "/" + wbCap);
+  const infSub = esc(laneActiveParts.join(" · ")) + " · " + (s.waiting ? '<span class="err">排队 ' + s.waiting + " 个</span>" : "无排队");
+
   $("#srvPill").innerHTML = '<span class="dot ok"></span><span>运行中 · v' + esc(s.version) + " · 已运行 " + esc(ago(s.started).replace("前", "")) + "</span>";
   $("#banner").innerHTML = (s.initial_password ? '<div class="banner">你还在用初始密码。建议点右上角「设置」改成自己的密码（改完服务器上的初始密码文件会自动删除）。</div>' : "");
   $("#summary").innerHTML = [
     ["Antigravity 账号", s.usable + " / " + s.accounts, "可用 / 总数"],
-    ["AI Studio 会话", DATA.studio && DATA.studio.configured ? (DATA.studio.ready || 0) + " / " + (DATA.studio.accounts || 0) : "未接入", DATA.studio && DATA.studio.error ? '<span class="err">' + esc(DATA.studio.error) + "</span>" : "就绪 / 总数 · 额度数字未提供"],
-    ["今日请求", t.ok + " / " + t.fail, "成功 / 失败"],
-    ["今日 Token", num(t.in) + " / " + num(t.out), "输入 / 输出（含思考）"],
-    ["正在处理 / 同时上限", s.inflight + " / " + s.usable * s.per_account,
-     "每个账号同时 " + s.per_account + " 个 · " + (s.waiting ? '<span class="err">排队 ' + s.waiting + " 个</span>" : "无排队")],
-  ].map(([a, b, c]) => '<div class="card"><div class="mute small">' + a + '</div><div class="big">' + esc(b) + '</div><div class="mute small">' + c + "</div></div>").join("");
+    ["AI Studio 会话", DATA.studio && DATA.studio.configured ? (DATA.studio.ready || 0) + " / " + (DATA.studio.accounts || 0) : "未接入", stSub],
+    ["Gemini 网页端（第三路）", gwBig, gwSub],
+    ["今日请求", t.ok + " / " + t.fail, reqSub],
+    ["今日 Token", num(t.in) + " / " + num(t.out), tokSub],
+    ["正在处理 / 同时上限", s.inflight + " / " + totCap, infSub],
+  ].map(([a, b, c]) => '<div class="card"><div class="mute small">' + a + '</div><div class="big"' + (a.startsWith("正在处理") && s.inflight > 0 ? ' style="color:var(--ok)"' : '') + '>' + esc(b) + '</div><div class="mute small">' + c + "</div></div>").join("");
   renderAccounts();
 }
 
@@ -197,20 +231,25 @@ function render() {
 let QUERY = "";
 const OPEN = new Set();
 function hayOf(a) {
-  const s = a.studio || {};
+  const s = a.studio || {}, w = a.geminiweb || {};
   return [a.name, a.email, a.proxy, a.egress_ip, a.country, a.status_text, a.enabled ? "" : "已关闭 关闭",
-          s.email, s.exit, s.disabled ? "ai studio 已关闭" : ""].join(" ").toLowerCase();
+          s.email, s.exit, s.disabled ? "ai studio 已关闭" : "",
+          w.email, w.exit, w.tier, w.disabled ? "gemini 网页端 已关闭" : ""].join(" ").toLowerCase();
 }
-function studioHay(s) { return [s.email, s.label, s.account_id, s.exit, "仅 ai studio", s.disabled ? "已关闭 关闭" : ""].join(" ").toLowerCase(); }
+function studioHay(s) {
+  const w = s.geminiweb || {};
+  return [s.email, s.label, s.account_id, s.exit, "仅 ai studio", s.disabled ? "已关闭 关闭" : "", w.exit, w.tier].join(" ").toLowerCase();
+}
+function webHay(w) { return [w.email, w.label, w.account_id, w.exit, w.tier, "仅 gemini 网页端", w.disabled ? "已关闭 关闭" : ""].join(" ").toLowerCase(); }
 function matches(hay) { return QUERY.split(/\s+/).filter(Boolean).every(w => hay.includes(w)); }
 function renderAccounts() {
-  const accs = DATA.accounts || [], only = (DATA.studio && DATA.studio.unlinked) || [];
-  const shownA = accs.filter(a => matches(hayOf(a))), shownS = only.filter(s => matches(studioHay(s)));
-  const total = accs.length + only.length, shown = shownA.length + shownS.length;
+  const accs = DATA.accounts || [], only = (DATA.studio && DATA.studio.unlinked) || [], webOnly = (DATA.geminiweb && DATA.geminiweb.unlinked) || [];
+  const shownA = accs.filter(a => matches(hayOf(a))), shownS = only.filter(s => matches(studioHay(s))), shownW = webOnly.filter(w => matches(webHay(w)));
+  const total = accs.length + only.length + webOnly.length, shown = shownA.length + shownS.length + shownW.length;
   $("#accCount").textContent = QUERY ? "找到 " + shown + " / " + total + " 个" : (total ? "共 " + total + " 个" : "");
   $("#accounts").innerHTML = !total ? '<div class="card">还没有账号。点右上角「＋ 添加账号」，按提示填代理并登录 Google。</div>' :
     !shown ? '<div class="card mute">没有匹配「' + esc(QUERY) + '」的账号。</div>' :
-    shownA.map(cardHtml).join("") + shownS.map(studioOnlyHtml).join("");
+    shownA.map(cardHtml).join("") + shownS.map(studioOnlyHtml).join("") + shownW.map(webOnlyHtml).join("");
   document.querySelectorAll("#accounts details[data-key]").forEach(d => { d.open = OPEN.has(d.dataset.key); });
 }
 $("#accSearch").addEventListener("input", e => { QUERY = e.target.value.trim().toLowerCase(); if (DATA) renderAccounts(); });
@@ -236,32 +275,38 @@ function quotaHtml(a) {
 
 function when(v) { if (!v) return "暂无"; const ts = typeof v === "number" ? v : Date.parse(v) / 1000; return Number.isFinite(ts) ? ago(ts) : "暂无"; }
 function studioState(s) {
-  if (s.disabled) return ["off", "已关闭（aistudio/ 模型不会用这个账号）"];
-  if (s.state === "login_required") return ["error", "需重新登录（已排队自动重建）"];
+  if (s.disabled) return ["off", "已关闭（不会调用此号 AI Studio）"];
+  if ((s.active_requests || 0) > 0) return ["ok", "正在处理 " + s.active_requests + " 个请求"];
+  if (s.state === "login_required") return ["error", "需重新登录"];
   if (s.error) return ["warn", s.error];
-  if (!s.ready) return ["warn", s.stale ? "状态待刷新" : "未就绪"];
-  return s.last_generation_ok_at ? ["ok", "可用 · 最近真实调用成功"] : ["ok", "管理状态可用 · 尚无真实调用记录"];
+  if (s.watch_cooldown && s.watch_cooldown.until > Date.now() / 1000) {
+    const mins = Math.max(1, Math.ceil((s.watch_cooldown.until - Date.now() / 1000) / 60));
+    return ["rate", "慢响应/限流休息中（还剩 " + mins + " 分钟）"];
+  }
+  if (!s.ready) return ["warn", s.stale ? "状态待刷新" : "未就绪（" + (s.state || "待检测") + "）"];
+  const hasOk = s.last_generation_ok_at || ((s.quota && s.quota.used_today && s.quota.used_today.succeeded) > 0) || ((s.week && s.week.succeeded) > 0);
+  return hasOk ? ["ok", "可用 · 最近真实调用成功"] : ["ok", "管理状态可用 · 待首次调用"];
 }
-function studioQuota(q) {
-  const u = q.used_today || {}, t = v => { const d = new Date(v); return isNaN(d) ? "" : (d.getMonth() + 1) + "-" + d.getDate() + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); };
+function studioQuota(q, w) {
+  const u = q.used_today || {}, wk = w || q.week || {}, t = v => { const d = new Date(v); return isNaN(d) ? "" : (d.getMonth() + 1) + "-" + d.getDate() + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); };
   const lim = (q.limits || []).map(l => '<div class="small"><span class="err">' + esc(l.model === "*" ? "全部模型" : l.model) + "：" + esc(l.kind) + (l.limit ? "（上限 " + l.limit + "）" : "") + "</span>，" + esc(t(l.until)) + " 恢复</div>").join("");
-  return '<div class="row small"><span class="mute">额度</span> 剩余 <b>未知</b>' + (q.plan && q.plan !== "未知" ? ' <span class="mute">· 档位 ' + esc(q.plan) + "</span>" : "") +
-    '<div class="small">今日已用（本网关记录）：请求 <b>' + (u.requests || 0) + "</b> 次（成功 " + (u.succeeded || 0) + "，被限额拒绝 " + (u.rate_limited || 0) + "）· Token " + num(u.total_tokens || 0) +
-    ' <span class="mute">· 太平洋时间 0 点重置（' + esc(t(q.resets_at)) + "）</span></div>" +
-    (lim || '<div class="small mute">没有模型处于限额冷却。</div>') +
-    '<div class="mute small">Google 不提供 AI Studio 的剩余额度；限额只在 Google 拒绝请求时才知道。不与 Antigravity 的百分比相加。</div></div>';
+  const uIn = u.in ?? u.input_tokens ?? 0, uOut = u.out ?? u.output_tokens ?? 0, uTot = u.total_tokens || (uIn + uOut);
+  const uFail = u.fail ?? ((u.failed || 0) + (u.rate_limited || 0));
+  return '<div class="row small"><span class="mute">档位</span> <b>' + esc(q.plan || "未知") + '</b> <span class="mute">· 太平洋时间 0 点重置（' + esc(t(q.resets_at)) + "）</span>" +
+    '<div class="small"><span class="mute">本路今日</span> 成功 <b>' + (u.succeeded || 0) + "</b> · 失败 " + uFail + (u.rate_limited ? "（限流 " + u.rate_limited + "）" : "") +
+    " · Token <b>" + num(uIn) + " / " + num(uOut) + "</b>（共 " + num(uTot) + "）" +
+    ' <span class="mute">｜近 7 天</span> ' + (wk.succeeded || 0) + " / " + (wk.fail ?? ((wk.failed || 0) + (wk.rate_limited || 0))) + "（" + num(wk.total_tokens || 0) + "）</div>" +
+    (lim || '<div class="small mute">没有模型处于限额冷却。</div>') + "</div>";
 }
 function studioBody(s) {
-  const [cls, text] = studioState(s), q = s.quota || {}, models = s.models || [];
-  return '<div class="row small"><span class="pill s-' + cls + '"><span class="dot"></span>' + esc(text) + "</span> " +
+  const [cls, text] = studioState(s), q = s.quota || {}, models = s.models || [], act = s.active_requests || 0;
+  return '<div class="row small"><span class="pill s-' + cls + '"' + (act > 0 ? ' style="border-color:var(--ok);color:var(--ok);font-weight:600"' : '') + '><span class="dot"></span>' + esc(text) + "</span> " +
     '<span class="mute">' + (s.exit ? "出口 " + esc(s.exit) : "出口：服务器本机网络") + "</span></div>" +
-    '<div class="row small"><span class="mute">会话同步</span> ' + esc(when(s.last_cookie_sync_at)) + ' <span class="mute">｜登录校验</span> ' + esc(when(s.last_identity_check_at)) +
-    ' <span class="mute">｜真实调用成功</span> ' + esc(when(s.last_generation_ok_at)) +
-    (s.last_generation_error_at ? ' <span class="mute">｜调用失败</span> <span class="err">' + esc(when(s.last_generation_error_at)) + "</span>" : "") +
-    (s.sync_pending ? ' · <span class="mute">等待自动同步</span>' : "") + (s.auto_repairs ? ' · <span class="mute">已自动重建 ' + s.auto_repairs + " 次</span>" : "") + "</div>" +
+    '<div class="row small"><span class="mute">正在处理</span> <b' + (act > 0 ? ' style="color:var(--ok)"' : '') + '>' + act + '</b> 个' +
+    ' <span class="mute">｜最近调用成功</span> ' + esc(when(s.last_generation_ok_at)) + "</div>" +
     (q.service_state && q.service_state !== "RUNNING" ? '<div class="row small err">AI Studio 生成服务未运行（' + esc(q.service_state) + '），网关会在有可用账号后自动启动</div>' : "") +
-    studioQuota(q) +
-    '<details class="small" data-key="st:' + esc(s.email || s.account_id) + '"><summary>AI Studio 模型（' + models.length + "）· 点一下复制</summary><div class=\"chips\">" + models.map(m => '<span class="chip" onclick="copy(\'aistudio/' + esc(m) + '\')">aistudio/' + esc(m) + "</span>").join("") + "</div></details>";
+    studioQuota(q, s.week) +
+    '<details class="small" data-key="st:' + esc(s.email || s.account_id) + '"><summary>AI Studio 模型（' + models.length + "）· 点一下复制</summary><div class=\"chips\">" + models.map(m => { const u = m === "gemini-helium" || m === "gemini-4-hydrogen" || m === "gemini-4-neon"; const id = u ? m : "aistudio/" + m; return '<span class="chip" onclick="copy(\'' + esc(id) + '\')">' + esc(id) + (u ? "（三路通用）" : "") + "</span>"; }).join("") + "</div></details>";
 }
 let LV = null;
 function liveLoginModal(email) {
@@ -397,10 +442,189 @@ function studioHtml(a) {
   if (a.studio_link === "unknown_email") return head + '<div class="row mute small">这个账号的真实 Google 邮箱还没有读到，无法关联 AI Studio。</div>';
   return head + '<div class="row mute small">未关联：没有邮箱为 ' + esc(a.email) + " 的 AI Studio 会话。</div>";
 }
+function webState(w) {
+  if (w.disabled) return ["off", "已关闭（第2顺位与 geminiweb/ 不会用这个账号）"];
+  if (w.state === "expired") return ["error", w.error || "网页会话已过期，点「重新登录」或「粘贴Cookie」恢复"];
+  if (w.error) return ["warn", w.error];
+  if (!w.ready) return ["warn", "未就绪（" + (w.state || "待检测") + "）"];
+  return w.last_success_at ? ["ok", "可用 · 服务端保活正常（已有真实调用成功）"] : ["ok", "会话可用 · 服务端每 25 分钟自动保活"];
+}
+function webBody(w) {
+  const [cls, text] = webState(w), models = w.models || [];
+  const hasNeon = models.includes("gemini-4-neon");
+  return '<div class="row small"><span class="pill s-' + cls + '"><span class="dot"></span>' + esc(text) + "</span> " +
+    '<span class="mute">' + (w.exit ? "出口 " + esc(w.exit) : "出口：本机直连") + "</span></div>" +
+    '<div class="row small"><span class="mute">档位</span> <b>' + esc(w.tier || "未知") + '</b>' +
+    (hasNeon ? "" : ' <span class="mute">（免费号任务模式支持 Helium/Hydrogen，切换 Neon/Carbon 时自动跳过）</span>') + "</div>" +
+    '<div class="row small">累计请求 <b>' + (w.requests || 0) + "</b> 次（失败 " + (w.errors || 0) + "）· 正在处理 " + (w.active_requests || 0) +
+    ' · <span class="mute">最近调用</span> ' + esc(when(w.last_used)) + ' · <span class="mute">最近成功</span> ' + esc(when(w.last_success_at)) + "</div>" +
+    '<div class="mute small row">排法 A 第 2 顺位：当第 1 路 AI Studio 达到限额或无 Ultra 模型时，自动无缝接力；独立开关不与其它两路互相影响。</div>' +
+    '<details class="small" data-key="gw:' + esc(w.email || w.account_id) + '"><summary>Gemini 网页端模型（' + models.length + '）· 点一下复制</summary><div class="chips">' +
+    models.map(m => { const u = m === "gemini-helium" || m === "gemini-4-hydrogen" || m === "gemini-4-neon"; const id = u ? m : "geminiweb/" + m; return '<span class="chip" onclick="copy(\'' + esc(id) + '\')">' + esc(id) + (u ? "（三路通用）" : "") + "</span>"; }).join("") + "</div></details>";
+}
+function webLoginBtn(email, hasWeb, kind) {
+  return ' <button class="small primary" onclick="webLiveLoginModal(\'' + esc(email || "") + '\', \'\', \'' + esc(kind || "") + '\')">' + (hasWeb ? "重新登录" : "在线登录") + "</button>";
+}
+function webCookieBtn(email) {
+  return ' <button class="small" onclick="webCookieModal(\'' + esc(email || "") + '\')">粘贴Cookie</button>';
+}
+function webLiveLoginModal(email, proxy, kind) {
+  const kLabel = kind === "enterprise" ? "Google 商业版企业网页端" : "Google Pro / Ultra 网页端";
+  openModal('<h3>' + (email ? esc(email) + ' · 在线登录 ' + kLabel : '在线登录 ' + kLabel + '（当前输出：' + esc(curPolicyLabel()) + '）') + '</h3>' +
+    '<p class="small mute" style="margin:4px 0">使用服务器独立 Firefox 隔离会话（自动挂该号专属代理、无 Windows DBSC 锁、不与 AI Studio 互踢）。先点一下画面里的输入框再打字，粘贴用 Ctrl+V；登录进入 Gemini 对话页后会自动抓取全套长期保活 Cookie 并关闭窗口。 <button class="small" id="lvZoom">按原始大小显示</button></p>' +
+    '<div id="lvStage" style="position:relative;min-height:260px;background:#000;border-radius:8px;overflow:hidden;display:flex;align-items:center;justify-content:center">' +
+    '<canvas id="lvCanvas" style="cursor:default;outline:none;touch-action:none"></canvas><span id="lvWait" class="mute small" style="position:absolute">正在通过该号专属代理启动服务器独立 Firefox 浏览器…</span></div>' +
+    '<textarea id="lvSink" style="position:absolute;left:-9999px;width:1px;height:1px" autocomplete="off"></textarea>' +
+    '<p id="lvRes" class="small"></p><div class="foot"><button id="lvCancel">取消登录</button></div>');
+  $("#modal").dataset.sticky = "1";
+  $("#mask").classList.add("lv");
+  const st = {email, view: "", ws: null, meta: null, pending: null, done: false, poll: 0, actual: false};
+  const fit = () => { const m = st.meta, stage = $("#lvStage"); if (!m || !stage) return;
+    const k = st.actual ? 1 : Math.min(1, stage.clientWidth / m.width, stage.clientHeight / m.height);
+    canvas.style.width = Math.round(m.width * k) + "px"; canvas.style.height = Math.round(m.height * k) + "px"; };
+  window.addEventListener("resize", fit);
+  LV = st;
+  const canvas = $("#lvCanvas"), sink = $("#lvSink");
+  const res = t => { $("#lvRes").innerHTML = t; };
+  const finish = (msg, kind) => {
+    if (st.done) return; st.done = true; clearInterval(st.poll); try { st.ws && st.ws.close(); } catch (e) {}
+    LV = null; window.removeEventListener("resize", fit); closeModal(); toast(msg, kind); refresh();
+  };
+  const send = m => { if (st.ws && st.ws.readyState === 1 && st.meta) st.ws.send(JSON.stringify({...m, context: st.meta.context})); };
+  const point = e => { const r = canvas.getBoundingClientRect(), m = st.meta;
+    return {x: Math.min(Math.max((e.clientX - r.left) / r.width * m.width, 0), m.width - 1), y: Math.min(Math.max((e.clientY - r.top) / r.height * m.height, 0), m.height - 1)}; };
+  canvas.onpointerdown = e => { if (!st.meta) return; e.preventDefault(); sink.focus({preventScroll: true}); canvas.setPointerCapture(e.pointerId); send({type: "pointer", action: "move", ...point(e)}); send({type: "pointer", action: "down", ...point(e), button: e.button}); };
+  canvas.onpointermove = e => { if (st.meta) send({type: "pointer", action: "move", ...point(e)}); };
+  canvas.onpointerup = e => { if (st.meta) send({type: "pointer", action: "up", ...point(e), button: e.button}); sink.focus({preventScroll: true}); };
+  canvas.onmousedown = e => e.preventDefault();
+  canvas.onwheel = e => { if (!st.meta) return; e.preventDefault(); const u = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? st.meta.height : 1; send({type: "wheel", ...point(e), dx: e.deltaX * u, dy: e.deltaY * u}); };
+  const keyDown = e => { if (e.isComposing || ["Process", "Unidentified", "Dead"].includes(e.key)) return; if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") return; e.preventDefault(); send({type: "key", action: "down", key: e.key}); };
+  const keyUp = e => { if (e.isComposing) return; e.preventDefault(); send({type: "key", action: "up", key: e.key}); };
+  sink.onkeydown = keyDown; sink.onkeyup = keyUp; canvas.setAttribute("tabindex", "-1"); canvas.onkeydown = keyDown; canvas.onkeyup = keyUp;
+  $("#lvZoom").onclick = () => { st.actual = !st.actual; $("#lvStage").classList.toggle("actual", st.actual); $("#lvZoom").textContent = st.actual ? "适应窗口" : "按原始大小显示"; fit(); };
+  sink.onpaste = e => { e.preventDefault(); send({type: "key", action: "up", key: "Control"}); const t = e.clipboardData.getData("text/plain"); if (t) send({type: "text", text: t}); };
+  sink.addEventListener("compositionend", e => { if (e.data) send({type: "text", text: e.data}); sink.value = ""; });
+  sink.addEventListener("input", e => { if (!e.isComposing && e.inputType === "insertText" && e.data) send({type: "text", text: e.data}); sink.value = ""; });
+  $("#lvCancel").onclick = async () => { if (st.view) await api("/geminiweb/login/" + st.view, {method: "DELETE"}).catch(() => {}); finish("已取消登录，原会话不变", ""); };
+  const connect = () => {
+    const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/panel/api/geminiweb/login-view/" + st.view);
+    ws.binaryType = "blob"; st.ws = ws;
+    ws.onmessage = async ev => {
+      if (typeof ev.data === "string") { const m = JSON.parse(ev.data);
+        if (m.type === "status") res('<span class="mute">状态：' + esc({starting: "启动中", waiting: "等待输入密码登录", saving: "检测到登录成功，正在保存完整保活 Cookie…"}[m.status] || m.status) + "</span>");
+        else if (m.type === "frame") st.pending = m;
+        return; }
+      const meta = st.pending, bmp = await createImageBitmap(ev.data);
+      if (canvas.width !== bmp.width) canvas.width = bmp.width; if (canvas.height !== bmp.height) canvas.height = bmp.height;
+      canvas.getContext("2d").drawImage(bmp, 0, 0); bmp.close(); st.meta = meta;
+      fit(); $("#lvWait").style.display = "none";
+    };
+    ws.onclose = () => { if (!st.done) setTimeout(() => { if (!st.done) connect(); }, 1500); };
+  };
+  api("/geminiweb/login", {body: {email: email || "", proxy: proxy || "", kind: kind || ""}}).then(r => {
+    st.view = r.view; connect();
+    $("#lvWait").textContent = r.exit_ip ? "正在启动独立 Firefox（专属代理出口：" + r.exit_ip + " " + r.country + "）…" : "正在启动独立 Firefox 浏览器…";
+    st.poll = setInterval(async () => {
+      try { const p = await api("/geminiweb/login/" + st.view);
+        if (p.state === "done") finish((p.email || email) + " 已在独立服务器浏览器登录 Gemini 网页端（长期保活已激活）", "ok");
+        else if (p.state === "failed" || p.state === "cancelled") { st.done = true; clearInterval(st.poll); try { st.ws.close(); } catch (e) {} LV = null; res('<span class="err">' + esc(p.error || "登录没有完成") + "</span>"); $("#lvCancel").textContent = "关闭"; $("#lvCancel").onclick = () => { closeModal(); refresh(); }; }
+      } catch (e) {}
+    }, 2500);
+  }).catch(e => { $("#lvWait").textContent = "服务器浏览器没有打开：" + e.message; res('<span class="err">' + esc(e.message) + "</span>"); $("#lvCancel").textContent = "关闭"; $("#lvCancel").onclick = () => { closeModal(); }; });
+}
+function webDelBtn(w) {
+  return w ? ' <button class="small danger" data-act="web-delete" data-email="' + esc(w.email || w.account_id) + '">删除</button>' : "";
+}
+function webSwitch(w) {
+  return w ? '<span class="sp"></span>' + switchHtml("web-toggle", 'data-email="' + esc(w.email || w.account_id) + '"', !w.disabled, "Gemini 网页端") : "";
+}
+function webHtml(card) {
+  if (DATA.geminiweb && DATA.geminiweb.enabled === false) {
+    return '<div class="row small src off"><b>Gemini 网页端</b> <span class="mute">第三路 · 当前已暂停启用</span></div>';
+  }
+  const email = card.email || (card.name && card.name.includes("@") ? card.name.toLowerCase() : "");
+  const w = card.geminiweb;
+  const head = '<div class="row small src' + (w && w.disabled ? " off" : "") + '"><b>Gemini 网页端</b> <span class="mute">第三路 · Gemini2API</span>' +
+    (DATA.geminiweb && DATA.geminiweb.configured && email ? webLoginBtn(email, !!w) + webCookieBtn(email) : "") + webDelBtn(w) + webSwitch(w) + "</div>";
+  if (!DATA.geminiweb || !DATA.geminiweb.configured) return head + '<div class="row mute small">这台网关还没有启用 Gemini 网页端通道。</div>';
+  if (DATA.geminiweb.error) return head + '<div class="row err small">' + esc(DATA.geminiweb.error) + "</div>";
+  if (w) return head + webBody(w);
+  if (!email) return head + '<div class="row mute small">这个账号尚未读到 Google 邮箱，无法关联第三路。</div>';
+  return head + '<div class="row mute small">未接入第三路：直接点上方「在线登录」在服务器独立 Firefox 中输密码登录（自动挂本号专属代理、无 DBSC 锁、不与 AI Studio 互踢）。</div>';
+}
+function addWebModal() {
+  openModal('<h3>接入 Gemini 网页端账号（免费号 / Pro 个人号 / 商业版混池 · 当前输出：' + esc(curPolicyLabel()) + '）</h3>' +
+    '<div class="banner" style="margin-bottom:10px;border-color:var(--ok);background:rgba(62,207,142,.10)">' +
+    '<b>极简方式（推荐）：直接点下方「一键打开在线浏览器登录」</b><br>' +
+    '在网页内嵌的服务器独立 Firefox 中输入账号密码即可自动完成绑定、永久保活（无 Windows DBSC 锁，关电脑也不掉线），并自动加入第三路网页端「任务」额度轮询号池（当前输出：<b>' + esc(curPolicyLabel()) + '</b>）！</div>' +
+    '<div class="field"><label>账号类型</label><select id="gwKind">' +
+    '<option value="pro" selected>Google Pro / Ultra 个人账号（gemini.google.com）</option>' +
+    '<option value="enterprise">Google 商业版企业账号（enterprise.gemini.google.com）</option></select></div>' +
+    '<div class="field"><label>Google 邮箱（选填：填了自动预填邮箱；Pro 号留空也能自动识别）</label><input id="gwEmail" placeholder="例如 name@gmail.com 或 user@example.com（可选）" autocomplete="off"></div>' +
+    '<div class="field"><label>代理地址（选填：留空自动走服务器美国保活代理）</label><input id="gwProxy" placeholder="留空自动使用默认美国代理（可选）" autocomplete="off"></div>' +
+    '<div style="margin-top:14px"><button class="primary" id="gwLiveGo" style="width:100%;padding:10px 14px;font-weight:600;font-size:15px">🌐 一键打开在线浏览器直接登录（免导 Cookie · 永久保活）</button></div>' +
+    '<details style="margin-top:14px"><summary class="small mute" style="cursor:pointer">高级选项：已有 Cookie 手动粘贴接入</summary>' +
+    '<div class="field"><label>整段 Cookie（JSON 数组或 name=value; ...）</label><textarea id="gwCk" spellcheck="false" autocomplete="off" style="min-height:95px" placeholder="粘贴包含 SAPISID / __Secure-1PSID 的整段 Cookie"></textarea></div>' +
+    '<div style="margin-top:8px;text-align:right"><button id="gwBindGo">验证 Cookie 并接入</button></div></details>' +
+    '<p id="gwRes" class="small"></p><div class="foot"><button onclick="closeModal()">取消</button></div>');
+  $("#gwLiveGo").onclick = () => {
+    const kind = $("#gwKind").value, email = $("#gwEmail").value.trim().toLowerCase(), proxy = $("#gwProxy").value.trim();
+    if (kind === "enterprise" && !email) { $("#gwRes").innerHTML = '<span class="err">商业版企业账号请先在上面填一下企业邮箱</span>'; return; }
+    webLiveLoginModal(email, proxy, kind);
+  };
+  $("#gwBindGo").onclick = async e => {
+    const kind = $("#gwKind").value, email = $("#gwEmail").value.trim().toLowerCase(), proxy = $("#gwProxy").value.trim(), raw = $("#gwCk").value.trim();
+    if (!raw) { $("#gwRes").innerHTML = '<span class="err">请先粘贴 Cookie</span>'; return; }
+    let cookies = raw;
+    if (raw[0] === "[" || raw[0] === "{") { try { cookies = JSON.parse(raw); } catch (err) { $("#gwRes").innerHTML = '<span class="err">JSON 格式不完整</span>'; return; } }
+    try {
+      const r = await busy(e.target, () => api("/geminiweb/bind", {body: {email, proxy, cookies, kind}}));
+      toast((r.email || "账号") + (r.ready ? " 已加入网页端轮询号池（" + curPolicyLabel() + "）" : " 已接入"), "ok");
+      closeModal(); refresh();
+    } catch (err) { $("#gwRes").innerHTML = '<span class="err">' + esc(err.message) + "</span>"; }
+  };
+}
+function webCookieModal(email) {
+  openModal('<h3>' + (email ? esc(email) + ' · 更新 Gemini 网页端 Cookie' : '粘贴 Cookie 接入 Gemini 网页端') + '</h3>' +
+    '<p class="small mute">请用 <b>Firefox 隐私窗口</b>登录 <code>gemini.google.com</code>，用 Cookie-Editor 导出整套 JSON 数组（含 <code>OSID</code> 与 <code>LSID</code>）粘贴到下方，随后<b>直接关闭隐私窗口（切勿点退出登录）</b>：</p>' +
+    '<div class="field"><textarea id="wckIn" spellcheck="false" autocomplete="off" style="min-height:130px" placeholder="粘贴 Cookie-Editor 导出的 JSON 数组，或请求头 Cookie 字符串"></textarea></div>' +
+    '<p id="wckRes" class="small"></p><div class="foot"><button onclick="closeModal()">取消</button><button class="primary" id="wckGo">保存并验证</button></div>');
+  $("#wckGo").onclick = async e => {
+    const raw = $("#wckIn").value.trim();
+    if (!raw) { $("#wckRes").innerHTML = '<span class="err">请先粘贴 Cookie</span>'; return; }
+    let cookies = raw;
+    if (raw[0] === "[" || raw[0] === "{") { try { cookies = JSON.parse(raw); } catch (err) { $("#wckRes").innerHTML = '<span class="err">JSON 格式不完整</span>'; return; } }
+    try {
+      const r = await busy(e.target, () => api("/geminiweb/bind", {body: {email, cookies}}));
+      toast((r.email || email) + " 的 Gemini 网页端会话已更新", "ok");
+      closeModal(); refresh();
+    } catch (err) { $("#wckRes").innerHTML = '<span class="err">' + esc(err.message) + "</span>"; }
+  };
+}
+function webDeleteModal(email) {
+  openModal('<h3>删除 Gemini 网页端会话 ' + esc(email) + '</h3><p>只会删除第三路（Gemini 网页端）保存的会话，<b>不影响</b>同一邮箱的 Antigravity 和 AI Studio。只是暂时停用建议直接关掉右侧开关。</p>' +
+    '<div class="field"><label>确认删除请输入 <b>' + esc(email) + '</b></label><input id="wdIn" autocomplete="off"></div>' +
+    '<div class="foot"><button onclick="closeModal()">取消</button><button class="primary" id="wdGo" style="background:var(--bad);border-color:var(--bad)">删除</button></div>');
+  $("#wdGo").onclick = async e => {
+    if ($("#wdIn").value.trim().toLowerCase() !== email.toLowerCase()) return toast("输入不一致", "bad");
+    try { await busy(e.target, () => api("/geminiweb/" + encodeURIComponent(email), {method: "DELETE"})); toast(email + " 的 Gemini 网页端会话已删除", "ok"); closeModal(); refresh(); }
+    catch (err) { toast(err.message, "bad"); }
+  };
+}
 function studioOnlyHtml(s) {
-  return '<div class="card acc' + (s.disabled ? " off" : "") + '"><div class="top"><h3>' + esc(s.email || s.label || s.account_id) + '</h3><span class="pill"><span class="dot"></span>仅 AI Studio</span></div>' +
-    '<div class="row small src"><b>Antigravity</b> <span class="mute">原有一路</span></div><div class="row mute small">未关联：这个邮箱没有 Antigravity 登录，只能调用 aistudio/ 模型。 <button class="small" onclick="addModal(\'' + esc(s.email || "") + '\')">添加 Antigravity 登录</button></div>' +
-    '<div class="row small src' + (s.disabled ? " off" : "") + '"><b>AI Studio</b> <span class="mute">第二路 · AIStudio2API</span>' + studioBtn(s.email, "重新登录") + studioDelBtn(s) + studioSwitch(s) + "</div>" + studioBody(s) + "</div>";
+  const webOn = !!(s.geminiweb && !s.geminiweb.disabled);
+  const act = (s.active_requests || 0) + ((s.geminiweb && s.geminiweb.active_requests) || 0);
+  const pillTxt = act > 0 ? ("正在处理 " + act) : (s.geminiweb ? "AI Studio + 网页端" : "仅 AI Studio");
+  const pillCls = act > 0 ? ' class="pill s-ok" style="border-color:var(--ok);color:var(--ok);font-weight:600"' : ' class="pill"';
+  return '<div class="card acc' + (!s.disabled || webOn ? "" : " off") + '"><div class="top"><h3>' + esc(s.email || s.label || s.account_id) + '</h3><span class="sp"></span><span' + pillCls + '><span class="dot"></span>' + pillTxt + '</span></div>' +
+    '<div class="row small src"><b>Antigravity</b> <span class="mute">原有一路</span></div><div class="row mute small">未关联：这个邮箱没有 Antigravity 登录。 <button class="small" onclick="addModal(\'' + esc(s.email || "") + '\')">添加 Antigravity 登录</button></div>' +
+    '<div class="row small src' + (s.disabled ? " off" : "") + '"><b>AI Studio</b> <span class="mute">第二路 · AIStudio2API</span>' + studioBtn(s.email, "重新登录") + studioDelBtn(s) + studioSwitch(s) + "</div>" + studioBody(s) +
+    (typeof webHtml === "function" ? webHtml(s) : "") + "</div>";
+}
+function webOnlyHtml(w) {
+  return '<div class="card acc' + (w.disabled ? " off" : "") + '"><div class="top"><h3>' + esc(w.email || w.label || w.account_id) + '</h3><span class="pill"><span class="dot"></span>仅 Gemini 网页端</span></div>' +
+    '<div class="row small src' + (w.disabled ? " off" : "") + '"><b>Gemini 网页端</b> <span class="mute">第三路 · ' + esc(curPolicyLabel()) + '</span>' + webLoginBtn(w.email, true, w.kind) + webCookieBtn(w.email) + webDelBtn(w) + webSwitch(w) + "</div>" +
+    webBody(w) + "</div>";
 }
 
 function switchHtml(act, attrs, on, what) {
@@ -418,22 +642,25 @@ function agModelsHtml(a) {
 function cardHtml(a) {
   const n = esc(a.name);
   const cool = a.cooldown_s ? "（还剩 " + Math.ceil(a.cooldown_s / 60) + " 分钟）" : "";
-  const studioOn = !!(a.studio && !a.studio.disabled);
-  return '<div class="card acc s-' + a.status + (a.enabled || studioOn ? "" : " off") + '">' +
-    '<div class="top"><h3>' + n + (a.email && a.email !== a.name.toLowerCase() ? ' <span class="mute small">' + esc(a.email) + "</span>" : "") + "</h3></div>" +
+  const studioOn = !!(a.studio && !a.studio.disabled), webOn = !!(a.geminiweb && !a.geminiweb.disabled);
+  const cardAct = (a.inflight || 0) + ((a.studio && a.studio.active_requests) || 0) + ((a.geminiweb && a.geminiweb.active_requests) || 0);
+  const topPill = cardAct > 0 ? '<span class="sp"></span><span class="pill s-ok" style="border-color:var(--ok);color:var(--ok);font-weight:600"><span class="dot"></span>正在处理 ' + cardAct + "</span>" : "";
+  return '<div class="card acc s-' + a.status + (a.enabled || studioOn || webOn ? "" : " off") + '">' +
+    '<div class="top"><h3>' + n + (a.email && a.email !== a.name.toLowerCase() ? ' <span class="mute small">' + esc(a.email) + "</span>" : "") + "</h3>" + topPill + "</div>" +
     '<div class="row small src' + (a.enabled ? "" : " off") + '"><b>Antigravity</b> <span class="mute">原有一路</span> <span class="pill s-' + a.status + '"><span class="dot"></span>' + esc(a.status_text + cool) + "</span>" +
     '<span class="sp"></span>' + switchHtml("toggle", "data-name=\"" + n + "\"", a.enabled, "Antigravity") + "</div>" +
     '<div class="row small"><span class="mute">代理</span> ' + (a.proxy ? esc(a.proxy) : '<span class="mute">无</span>') +
     (a.egress_ip ? ' · <span class="mute">出口</span> ' + esc(a.egress_ip) + (a.country ? " " + esc(a.country) : "") : "") + "</div>" +
     (a.verify_url ? '<div class="verify small">Google 要求验证这个账号：<a href="' + esc(a.verify_url) + '" target="_blank" rel="noopener">打开验证页面</a>（浏览器要登录的是这个账号用的 Google 账号），验证完点「检测」。</div>' : "") +
     '<div class="row small"><span class="mute">额度</span> <span class="mute">' + (a.quota_at ? "· " + esc(ago(a.quota_at)) + "读取" : "") + "</span>" + quotaHtml(a) + "</div>" +
-    '<div class="row small"><span class="mute">今日</span> 成功 ' + a.today.ok + " · 失败 " + a.today.fail + " · Token " + num(a.today.in) + " / " + num(a.today.out) +
+    '<div class="row small"><span class="mute">本路今日</span> 成功 ' + a.today.ok + " · 失败 " + a.today.fail + " · Token " + num(a.today.in) + " / " + num(a.today.out) +
     ' <span class="mute">｜近 7 天</span> ' + a.week.ok + " / " + a.week.fail + "</div>" +
     '<div class="row small"><span class="mute">正在处理</span> ' + a.inflight + " / " + DATA.server.per_account + ' <span class="mute">｜上次检测</span> ' + esc(ago(a.last_check_at)) +
     (a.last_check_msg ? "：" + (a.last_check_ok ? "" : '<span class="err">') + esc(a.last_check_msg) + (a.last_check_ok ? "" : "</span>") : "") + "</div>" +
     (a.last_error ? '<div class="row small"><span class="mute">最近错误（' + esc(ago(a.last_error_at)) + '）</span> <span class="err">' + esc(kindText(a.last_error)).slice(0, 220) + "</span></div>" : "") +
     agModelsHtml(a) +
     studioHtml(a) +
+    (typeof webHtml === "function" ? webHtml(a) : "") +
     '<div class="acts">' +
     '<button data-act="check" data-name="' + n + '">检测</button>' +
     '<button data-act="quota" data-name="' + n + '">刷新额度</button>' +
@@ -466,6 +693,11 @@ document.addEventListener("change", async e => {
     try { await api("/studio/" + encodeURIComponent(el.dataset.email) + "/enabled", {body: {enabled: el.checked}}); toast(el.dataset.email + " 的 AI Studio" + (el.checked ? " 已开启，aistudio/ 模型会用它" : " 已关闭，aistudio/ 模型不再用它（Antigravity 不受影响）"), "ok"); refresh(); }
     catch (err) { el.checked = !el.checked; toast(err.message, "bad"); }
     finally { el.disabled = false; }
+  } else if (el.dataset.act === "web-toggle") {
+    el.disabled = true;
+    try { await api("/geminiweb/" + encodeURIComponent(el.dataset.email) + "/enabled", {body: {enabled: el.checked}}); toast(el.dataset.email + " 的 Gemini 网页端" + (el.checked ? " 已开启，排法 A 第 2 顺位与 geminiweb/ 会用它" : " 已关闭（不影响 Antigravity 和 AI Studio）"), "ok"); refresh(); }
+    catch (err) { el.checked = !el.checked; toast(err.message, "bad"); }
+    finally { el.disabled = false; }
   }
 });
 document.addEventListener("click", async e => {
@@ -481,6 +713,7 @@ document.addEventListener("click", async e => {
     if (act === "proxy") proxyModal(name);
     if (act === "delete") deleteModal(name);
     if (act === "studio-delete") studioDeleteModal(b.dataset.email);
+    if (act === "web-delete") webDeleteModal(b.dataset.email);
   } catch (err) { toast(err.message, "bad"); }
 });
 
@@ -520,41 +753,22 @@ function steps(i) { return '<div class="steps">' + ["1 账号信息", "2 登录 
 
 function addModal(prefill) {
   $("#modal").dataset.sticky = "1";
-  let mode = "token";
-  openModal('<h3>添加新账号</h3>' +
-    '<div class="tabs"><button data-m="token" class="on">Refresh Token（不用打开登录页）</button><button data-m="oauth">OAuth 授权（打开 Google 登录页）</button></div>' +
+  openModal('<h3>添加新账号（OAuth 授权）</h3>' + steps(0) +
     '<div class="field"><label>账号名字（可以直接用 Google 邮箱，也可以随便起，例如 g4）</label><input id="anName" value="' + esc(typeof prefill === "string" && prefill ? prefill : nextName()) + '"></div>' +
-    '<div id="anTok" style="display:none"><div class="field"><label>Refresh Token</label><textarea id="rtVal" spellcheck="false" autocomplete="off" placeholder="在此处粘贴您的 Refresh Token\n\n支持格式：\n1. 单个 Token（1//...）\n2. JSON（含 refresh_token 字段，如导出的 {email, refresh_token}）\n3. 任意包含 Token 的文本（自动提取）"></textarea></div>' +
-    '<p class="small mute">只能用 Antigravity 登录得到的 refresh_token；Gemini CLI 等其它程序的不能用。写进这个账号的登录文件（权限 600），不记日志。</p></div>' +
     '<div class="field"><label>代理（可选，例如 socks5://用户名:密码@1.2.3.4:1080；留空 = 用服务器本机网络）</label><input id="anProxy" type="password" autocomplete="off"></div>' +
     '<label class="small mute"><input type="checkbox" style="width:auto" onchange="anProxy.type=this.checked?\'text\':\'password\'"> 显示</label>' +
     '<p class="small mute">每个账号最好用不同出口 IP 的代理，避免多个账号被 Google 关联；不想用代理可以留空。</p>' +
     '<p id="anRes" class="small"></p><details><summary class="small">已经用过的代理</summary><div id="anUsed"><span class="spin"></span></div></details>' +
-    '<div class="foot"><button onclick="cancelAdd()">取消</button><button class="primary" id="anNext">继续</button></div>');
+    '<div class="foot"><button onclick="cancelAdd()">取消</button><button class="primary" id="anNext">继续授权</button></div>');
   proxyTable(true).then(h => { if ($("#anUsed")) $("#anUsed").innerHTML = h; });
-  const setMode = m => { mode = m; $("#anTok").style.display = m === "token" ? "block" : "none";
-    document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x.dataset.m === m));
-    $("#anNext").textContent = m === "token" ? "确认添加" : "继续授权"; };
-  document.querySelectorAll(".tabs button").forEach(x => x.onclick = () => setMode(x.dataset.m));
-  setMode("token");
-  const auto = $("#anName").value;
-  $("#rtVal").oninput = () => { const m = $("#rtVal").value.match(/"email"\s*:\s*"([^"\s]+@[^"\s]+)"/); if (m && $("#anName").value === auto) $("#anName").value = m[1]; };
   $("#anNext").onclick = async e => {
     const name = $("#anName").value.trim(), proxy = $("#anProxy").value.trim();
     try {
-      const r = await busy(e.target, async () => {
-        const c = await api("/accounts", {body: {name, proxy}});
-        if (mode === "token") {
-          try { c.login = await api("/accounts/" + name + "/login/token", {body: {refresh_token: $("#rtVal").value}}); }
-          catch (err) { api("/accounts/" + name, {method: "DELETE"}).catch(() => {}); throw err; }
-        }
-        return c; });
+      const r = await busy(e.target, () => api("/accounts", {body: {name, proxy}}));
       let msg = r.egress_ip ? "代理可用，出口 IP " + r.egress_ip + " " + (r.country || "") : "已创建";
       if (r.same_ip_as.length) msg += "（提醒：这个代理 / 出口 IP 以前被 " + r.same_ip_as.join("、") + " 用过）";
-      if (r.login) { msg = name + " 登录成功" + (r.login.email ? "（" + r.login.email + "）" : "");
-        if (r.login.same_email_as.length) msg += "；提醒：账号 " + r.login.same_email_as.join("、") + " 登录的也是这个 Google 账号"; }
-      toast(msg, (r.same_ip_as.length || (r.login && r.login.same_email_as.length)) ? "bad" : "ok"); refresh();
-      if (mode === "token") checkStep(name); else loginModal(name, true);
+      toast(msg, r.same_ip_as.length ? "bad" : "ok"); refresh();
+      loginModal(name, true);
     } catch (err) { $("#anRes").innerHTML = '<span class="err">' + esc(err.message) + "</span>"; }
   };
 }
@@ -562,26 +776,11 @@ window.cancelAdd = () => { delete $("#modal").dataset.sticky; closeModal(); };
 
 function loginModal(name, wizard) {
   $("#modal").dataset.sticky = "1";
-  openModal('<h3>' + (wizard ? "添加账号 " : "重新登录 ") + esc(name) + '</h3>' +
-    '<div class="tabs"><button data-m="token" class="on">Refresh Token（不用打开登录页）</button><button data-m="oauth">OAuth 授权（打开 Google 登录页）</button></div>' +
-    '<div id="lgOauth" style="display:none"><ol class="small"><li>点「开始登录」，再点出现的按钮在浏览器里打开 Google 页面，选这个账号要用的 Google 账号，同意授权。</li>' +
+  openModal('<h3>' + (wizard ? "添加账号 " : "重新登录 ") + esc(name) + '（OAuth 授权）</h3>' + (wizard ? steps(1) : "") +
+    '<div id="lgOauth"><ol class="small"><li>点「开始登录」，再点出现的按钮在浏览器里打开 Google 页面，选这个账号要用的 Google 账号，同意授权。</li>' +
     '<li>授权后浏览器会跳到一个<b>打不开的网址</b>（以 localhost 开头），或者页面上显示一串<b>授权码</b>。</li><li>把地址栏里的<b>整串网址</b>（或授权码）粘贴到下面的框里，点「完成登录」。</li></ol>' +
     '<div id="lgArea"><button class="primary" id="lgStart">开始登录</button></div><p id="lgRes" class="small"></p></div>' +
-    '<div id="lgTok"><div class="field"><label>Refresh Token</label><textarea id="rtVal" spellcheck="false" autocomplete="off" placeholder="在此处粘贴您的 Refresh Token（单个 1//... 或含 refresh_token 的 JSON）"></textarea></div>' +
-    '<p class="small mute">只能用 Antigravity 登录得到的 refresh_token。不能用时原来的登录不变。</p><p><button class="primary" id="rtGo">确认登录</button></p><p id="rtRes" class="small"></p></div>' +
     '<div class="foot"><button id="lgCancel">' + (wizard ? "以后再登录" : "取消") + "</button></div>");
-  document.querySelectorAll(".tabs button").forEach(x => x.onclick = () => {
-    document.querySelectorAll(".tabs button").forEach(y => y.classList.toggle("on", y === x));
-    $("#lgOauth").style.display = x.dataset.m === "oauth" ? "block" : "none"; $("#lgTok").style.display = x.dataset.m === "token" ? "block" : "none"; });
-  $("#rtGo").onclick = async e => {
-    try { const r = await busy(e.target, () => api("/accounts/" + name + "/login/token", {body: {refresh_token: $("#rtVal").value}}));
-      $("#rtVal").value = "";
-      let msg = name + " 登录成功" + (r.email ? "（" + r.email + "）" : "");
-      if (r.same_email_as.length) msg += "；提醒：账号 " + r.same_email_as.join("、") + " 登录的也是这个 Google 账号";
-      toast(msg, r.same_email_as.length ? "bad" : "ok");
-      if (wizard) checkStep(name); else { delete $("#modal").dataset.sticky; closeModal(); refresh(); } }
-    catch (err) { $("#rtRes").innerHTML = '<span class="err">' + esc(err.message) + "</span>"; }
-  };
   $("#lgCancel").onclick = async () => { api("/accounts/" + name + "/login/cancel", {body: {}}).catch(() => {}); delete $("#modal").dataset.sticky; closeModal(); refresh(); };
   $("#lgStart").onclick = async e => {
     try { const r = await busy(e.target, () => api("/accounts/" + name + "/login/start", {body: {}}));
@@ -651,7 +850,7 @@ async function connectModal() {
     '<div class="kv"><span class="mute">Anthropic 接口</span><code>' + esc(c.anthropic) + '</code><button onclick="copy(CONNECT.anthropic)">复制</button></div>' +
     '<div class="kv"><span class="mute">密钥</span><code id="keyShow">' + esc(mask) + '</code><span><button onclick="keyShow.textContent=CONNECT.key">显示</button> <button onclick="copy(CONNECT.key)">复制</button></span></div>' +
     '<div class="kv"><span class="mute">推荐模型</span><code>' + esc(c.default_model) + '</code><button onclick="copy(CONNECT.default_model)">复制</button></div>' +
-    '<div class="field"><label>全部模型名（点一下复制；结尾 -low / -medium / -high 是思考档位）</label><div class="chips">' + c.models.map(m => '<span class="chip" onclick="copy(\'' + esc(m) + '\')">' + esc(m) + "</span>").join("") + "</div></div>" +
+    '<div class="field"><label>全部模型名（点一下复制；gemini-4-hydrogen / gemini-4-neon 已强制三路通用池化：AI Studio → Gemini Web → Antigravity）</label><div class="chips">' + c.models.map(m => '<span class="chip" onclick="copy(\'' + esc(m) + '\')">' + esc(m) + "</span>").join("") + "</div></div>" +
     '<div class="field"><label>Codex（~/.codex 里的配置；密钥放在环境变量 ACPANT_KEY）</label><pre>' + esc(codex) + '</pre></div>' +
     '<div class="field"><label>PI-Desktop / Cline / Cherry Studio 等</label><pre>供应商类型：OpenAI 兼容\nBase URL：' + esc(c.openai) + '\nAPI Key：上面的密钥\n模型：' + esc(c.default_model) + '</pre></div>' +
     '<div class="field"><label>命令行测试</label><pre>' + esc(curl) + '</pre></div><div class="foot"><button onclick="closeModal()">关闭</button></div>');
@@ -664,7 +863,7 @@ async function testModal() {
   $("#tsGo").onclick = async e => {
     $("#tsOut").innerHTML = "";
     try { const r = await busy(e.target, () => api("/test", {body: {model: $("#tsModel").value, prompt: $("#tsPrompt").value}}));
-      $("#tsOut").innerHTML = r.ok ? '<p class="small mute">' + (r.source === "aistudio" ? "AI Studio" : "Antigravity") + " · 账号 " + esc(r.account) + " · " + r.seconds + " 秒</p><pre>" + esc(r.text) + "</pre>" : '<p class="err">' + esc(kindText(r.error)) + "</p>"; refresh(); }
+      $("#tsOut").innerHTML = r.ok ? '<p class="small mute">' + (r.source === "aistudio" ? "AI Studio（第1路）" : (r.source === "geminiweb" ? "Gemini 网页端（第2路）" : "Antigravity（第3路）")) + (r.account ? " · 账号 " + esc(r.account) : "") + " · " + r.seconds + " 秒</p><pre>" + esc(r.text) + "</pre>" : '<p class="err">' + esc(kindText(r.error)) + "</p>"; refresh(); }
     catch (err) { $("#tsOut").innerHTML = '<p class="err">' + esc(err.message) + "</p>"; }
   };
 }
@@ -719,9 +918,82 @@ function followUpdate(fromVersion) {
   }, 2500);
 }
 
+function _modelControlsHtml(prefix) {
+  const mp = curPolicy();
+  const cat = (mp.catalog && mp.catalog.length) ? mp.catalog : [
+    {id: "gemini-helium", label: "Gemini Helium（氦 · 主力推荐，三路全通）"},
+    {id: "gemini-4-neon", label: "Gemini 4 Neon（氖 · 深度推理，Pro网页号 + AG + Studio）"},
+    {id: "gemini-4-carbon", label: "Gemini 4 Carbon（碳 · 旗舰满血）"},
+    {id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen（氢 · 高速 4 系）"},
+    {id: "gemini-3.8-flash", label: "Gemini 3.8 Flash（AG + Studio 双路）"},
+    {id: "gemini-pro-orchestrator-neon", label: "Gemini Orchestrator Neon（仅 Antigravity）"},
+    {id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5（仅 Antigravity）"},
+    {id: "claude-opus-5-5", label: "Claude Opus 5.5（仅 Antigravity）"},
+    {id: "passthrough", label: "不强制统一（按客户端请求原模型调用）"}
+  ];
+  const effs = (mp.efforts && mp.efforts.length) ? mp.efforts : [
+    {id: "low", label: "低档 (Low)"},
+    {id: "medium", label: "中档 (Medium)"},
+    {id: "high", label: "高档 (High)"},
+    {id: "xhigh", label: "超高档 (XHigh)"}
+  ];
+  return '<div class="field"><label>全局输出模型（COOL AI 等客户端发来的文本/视觉请求将统一用此模型回答）</label><select id="' + prefix + 'Base">' +
+    cat.map(c => '<option value="' + esc(c.id) + '"' + (c.id === mp.base ? " selected" : "") + ">" + esc(c.label) + "</option>").join("") + "</select></div>" +
+    '<div class="field" id="' + prefix + 'EffRow"><label>思考强度档位（Reasoning Effort）</label><select id="' + prefix + 'Effort">' +
+    effs.map(e => '<option value="' + esc(e.id) + '"' + (e.id === mp.effort ? " selected" : "") + ">" + esc(e.label) + "</option>").join("") + "</select></div>" +
+    '<div class="small mute" id="' + prefix + 'Hint" style="margin:6px 0;line-height:1.55"></div>';
+}
+function _bindModelControls(prefix, saveBtnId, closeOnSave) {
+  const bSel = $("#" + prefix + "Base"), eSel = $("#" + prefix + "Effort"), eRow = $("#" + prefix + "EffRow"), hint = $("#" + prefix + "Hint");
+  const updateHint = () => {
+    const b = bSel.value, e = eSel.value;
+    if (eRow) eRow.style.display = (b === "passthrough") ? "none" : "block";
+    if (!hint) return;
+    if (b === "passthrough") {
+      hint.innerHTML = "当前为<b>不强制统一</b>：客户端传什么模型就调什么模型，三路额度优先级不变（第三路网页端首选 → 第一路 Antigravity 次选 → AI Studio 备选）。";
+      return;
+    }
+    const allWeb = [ ...((DATA && DATA.accounts) || []).map(a => a.geminiweb).filter(Boolean),
+      ...(((DATA && DATA.studio && DATA.studio.unlinked) || []).map(s => s.geminiweb).filter(Boolean)),
+      ...((DATA && DATA.geminiweb && DATA.geminiweb.unlinked) || []) ];
+    const webSup = allWeb.filter(w => w.ready && (w.models || []).includes(b)).length;
+    const agSup = (DATA && DATA.server && DATA.server.usable) || 0;
+    const stSup = (DATA && DATA.studio && DATA.studio.ready) || 0;
+    const mp = curPolicy();
+    const item = ((mp.catalog || []).find(c => c.id === b)) || {lanes: ["geminiweb", "antigravity", "aistudio"]};
+    const parts = [];
+    if (item.lanes.includes("geminiweb")) parts.push("① 首选：第三路网页端任务额度（当前支持该模型的就绪号 <b>" + webSup + "</b> 个）");
+    if (item.lanes.includes("antigravity")) parts.push((parts.length + 1 === 1 ? "① 主力" : "② 次选") + "：第一路 Antigravity（可用 <b>" + agSup + "</b> 个）");
+    if (item.lanes.includes("aistudio")) parts.push("③ 备选：AI Studio 兜底（就绪 <b>" + stSup + "</b> 个）");
+    hint.innerHTML = "额度调用顺序：" + parts.join(" → ") + "<br>（图像生成与轻量标题请求不受影响；点保存后<b>毫秒级热切换，无需重启服务、不中断正在运行的任务</b>）";
+  };
+  bSel.onchange = updateHint; eSel.onchange = updateHint; updateHint();
+  $("#" + saveBtnId).onclick = async ev => {
+    try {
+      const r = await busy(ev.target, () => api("/model-policy", {body: {base: bSel.value, effort: eSel.value}}));
+      CONNECT = null;
+      if (DATA && r.model_policy) DATA.model_policy = r.model_policy;
+      toast("已切换全局输出模型为：" + (r.model_policy ? r.model_policy.short_label : bSel.value) + "（已实时生效）", "ok");
+      if (closeOnSave) closeModal();
+      await refresh();
+    } catch (err) { toast(err.message, "bad"); }
+  };
+}
+function modelModal() {
+  const mp = curPolicy();
+  openModal('<h3>切换全局输出模型</h3>' +
+    '<div class="banner" style="margin-bottom:12px;border-color:var(--acc);background:rgba(124,140,255,.10)">当前生效：<b>' + esc(mp.short_label) + '</b>' + (mp.enabled ? '（<code>' + esc(mp.full_model) + '</code>）' : '') + '</div>' +
+    _modelControlsHtml("mm") +
+    '<div class="foot"><button onclick="closeModal()">取消</button><button class="primary" id="mmSave">立即切换（免重启）</button></div>');
+  _bindModelControls("mm", "mmSave", true);
+}
+
 function settingsModal() {
   const s = DATA.settings, srv = DATA.server, u = DATA.update || {};
-  openModal('<h3>设置</h3><h4 style="margin:6px 0">版本更新</h4>' +
+  openModal('<h3>设置</h3><h4 style="margin:6px 0">全局输出模型与思考档位</h4>' +
+    _modelControlsHtml("stMp") +
+    '<div class="foot" style="justify-content:flex-start"><button class="primary" id="stMpSave">切换输出模型（立即生效）</button></div>' +
+    '<h4 style="margin:18px 0 6px">版本更新</h4>' +
     '<p class="small">当前版本 <b>v' + esc(srv.version) + "</b>" + (u.latest ? (u.available ? ' · <span class="err">有新版本 v' + esc(u.latest) + "</span>" : " · 已是最新") : "") +
     (u.checked_at ? ' <span class="mute">（' + esc(ago(u.checked_at)) + "检查）</span>" : "") + "</p>" +
     '<label><input type="checkbox" id="stUpd" style="width:auto"' + (s.update_check !== false ? " checked" : "") + (u.every_hours > 0 ? "" : " disabled") + "> 自动检查新版本（每 " + (u.every_hours || 6) + " 小时读一次 GitHub 上的更新日志，不上传任何数据）</label>" +
@@ -740,6 +1012,7 @@ function settingsModal() {
     '<div class="foot" style="justify-content:flex-start"><button class="primary" id="stSave">保存巡检设置</button></div>' +
     '<h4 style="margin:18px 0 6px">修改面板密码</h4><div class="field"><input id="pwOld" type="password" placeholder="原密码"></div><div class="field"><input id="pwNew" type="password" placeholder="新密码（至少 8 位）"></div>' +
     '<div class="foot" style="justify-content:flex-start"><button id="pwSave">修改密码</button></div><div class="foot"><button onclick="closeModal()">关闭</button></div>');
+  _bindModelControls("stMp", "stMpSave", false);
   $("#stSave").onclick = async e => { try { await busy(e.target, () => api("/settings", {body: {auto_check: $("#stAuto").checked, check_hours: +$("#stHours").value, prompt_check: $("#stPrompt").checked}})); toast("巡检设置已保存", "ok"); refresh(); } catch (err) { toast(err.message, "bad"); } };
   $("#stUpdSave").onclick = async e => { try { await busy(e.target, () => api("/settings", {body: {update_check: $("#stUpd").checked}})); toast("已保存", "ok"); refresh(); } catch (err) { toast(err.message, "bad"); } };
   $("#stUpdOpen").onclick = () => updateModal();
