@@ -937,7 +937,7 @@ function _modelControlsHtml(prefix) {
     {id: "high", label: "高档 (High)"},
     {id: "xhigh", label: "超高档 (XHigh)"}
   ];
-  return '<div class="field"><label>全局输出模型（COOL AI 等客户端发来的文本/视觉请求将统一用此模型回答）</label><select id="' + prefix + 'Base">' +
+  return '<div class="field"><label>全局输出模型（下游客户端发来的文本/视觉请求将统一用此模型回答）</label><select id="' + prefix + 'Base">' +
     cat.map(c => '<option value="' + esc(c.id) + '"' + (c.id === mp.base ? " selected" : "") + ">" + esc(c.label) + "</option>").join("") + "</select></div>" +
     '<div class="field" id="' + prefix + 'EffRow"><label>思考强度档位（Reasoning Effort）</label><select id="' + prefix + 'Effort">' +
     effs.map(e => '<option value="' + esc(e.id) + '"' + (e.id === mp.effort ? " selected" : "") + ">" + esc(e.label) + "</option>").join("") + "</select></div>" +

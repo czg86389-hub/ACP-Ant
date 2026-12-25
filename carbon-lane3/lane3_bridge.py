@@ -79,7 +79,7 @@ FORCED_MODEL_WITH_LEVEL = "gemini-helium-high"
 FORCED_EFFORT = "high"
 ADVERTISED_MODELS = ["gemini-helium", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]
 
-# Keep SSE stream alive during heavy Neon-High multi-image reasoning so COOL AI's 45s STALL_WAIT
+# Keep SSE stream alive during heavy Neon-High multi-image reasoning so downstream clients' 45s STALL_WAIT
 # and 70s FIRST_BYTE_WAIT never fire a duplicate 2nd-account hedge request.
 EARLY_STREAM_COMMIT_WAIT = 14.0
 SSE_HEARTBEAT_INTERVAL = 16.0

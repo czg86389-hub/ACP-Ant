@@ -14,18 +14,6 @@
 
 [English](#english)
 
-## 🎬 推荐：COOL AI — 电商 AI 视频与图片一站式创作
-
-上传一张商品图，就能做出口播带货视频、剧情带货短剧和整套电商详情页。
-
-- **口播带货视频**：自动写脚本、分镜和台词，一键生成真人口播带货视频
-- **剧情带货视频**：反转短剧、对话短剧、剧情植入，自动编剧、分镜、出片
-- **电商详情图**：一张白底图，一键生成首图、场景图、卖点图、细节图、对比图整套
-- **AI 图片与工具**：商品精修、GIF 动图、数字人、字幕擦除、画质增强
-
-👉 立即体验：[www.coolai.mov](https://www.coolai.mov/?utm_source=github&utm_medium=readme&utm_campaign=acp-ant)
-
-
 ---
 
 ## 它做了什么
@@ -496,18 +484,6 @@ All settings are listed in [gateway.env.example](gateway.env.example).
 ### AI Studio as a second source (optional, since 1.5.0)
 
 Besides Antigravity, the gateway can serve **Google AI Studio** through [AIStudio2API](https://github.com/Mag1cFall/AIStudio2API). Same base URL and key: normal model names go to Antigravity, `aistudio/<model>` goes to AI Studio (the model name is used as is, never swapped). Enable it with `/opt/acp-ant/aistudio.sh setup` (needs Docker; starts a dedicated AIStudio2API container on 127.0.0.1:2051), then in the web panel click **＋ 接入 AI Studio**, enter the Google e-mail and sign in inside the **server-side browser** shown in the panel. Server-side sign-ins are not bound to any PC; cookies copied from Windows Chrome are device-bound and expire after about 2 hours without that PC. Accounts of both sources are matched by verified e-mail; `X-ACP-Account: <name or e-mail>` pins a request to one account. Google does not report AI Studio's remaining quota, so the panel shows it as unknown plus today's usage and any limits Google reported. Since 1.5.5, `gemini-3.8-flash`, `gemini-4-hydrogen` and `gemini-4-neon` share quota across both sources: when the named source is at its limit, cooling down or unavailable, the same request is served by the other one (`aistudio/gemini-4-neon` ↔ `gemini-4-neon`), switching only before any answer was sent; set the list with `AGY_SHARED_MODELS` (empty = off). Without a requested thought level, `gemini-4-neon` / `gemini-4-hydrogen` use `xhigh` and `gemini-3.8-flash` uses `high` on both sources (`AGY_DEFAULT_LEVELS`). Disable with `aistudio.sh remove`.
-
-### 🎬 Recommended: COOL AI — AI video & image studio for e-commerce
-
-Upload one product photo and get talking-head sales videos, story-style ad shorts and a complete product detail-page image set.
-
-- **Talking-head sales videos**: script, shots and lines written for you, generated in one click
-- **Story ads**: twist, dialogue and product-placement shorts, scripted and storyboarded automatically
-- **Product detail images**: hero, lifestyle, selling-point, detail and comparison images from one white-background photo
-- **More tools**: product retouching, GIF animations, digital humans, subtitle removal, upscaling
-
-👉 Try it: [www.coolai.mov](https://www.coolai.mov/?utm_source=github&utm_medium=readme&utm_campaign=acp-ant)
-
 
 **Disclaimer:** this is an unofficial tool, not affiliated with Google. Follow the Antigravity terms of service. Sharing a personal subscription with many users or with a commercial service may break those terms and get accounts restricted. Use at your own risk. Tested with `agy` 1.5.2.
 
